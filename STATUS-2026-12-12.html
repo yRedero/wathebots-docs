@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wathe Bots — Status Report 2026-12-12</title>
+<style>
+  :root { --bg:#14161c; --panel:#1d212b; --ink:#e8e6df; --dim:#9aa0ad; --acc:#d9a441; --ok:#7fb069; --bad:#c0574f; --line:#2c3240; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 "Segoe UI", system-ui, sans-serif; }
+  .wrap { max-width:1000px; margin:0 auto; padding:32px 24px 80px; }
+  h1 { font-size:26px; margin:0 0 4px; letter-spacing:.3px; }
+  h1 .sub { color:var(--dim); font-size:15px; font-weight:400; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:12px; font-size:12px; font-weight:600; vertical-align:middle; }
+  .badge.paused { background:#3a2f18; color:var(--acc); border:1px solid var(--acc); }
+  .badge.ok { background:#20301c; color:var(--ok); border:1px solid var(--ok); }
+  .badge.bad { background:#331d1b; color:var(--bad); border:1px solid var(--bad); }
+  h2 { font-size:19px; margin:38px 0 10px; color:var(--acc); border-bottom:1px solid var(--line); padding-bottom:6px; }
+  h3 { font-size:15px; margin:18px 0 6px; }
+  p, li { color:var(--ink); }
+  .dim { color:var(--dim); }
+  code, pre { font-family:"JetBrains Mono", ui-monospace, monospace; font-size:13px; }
+  code { background:#252a36; padding:1px 5px; border-radius:4px; }
+  pre { background:#10131a; border:1px solid var(--line); border-radius:8px; padding:12px 14px; overflow-x:auto; color:#cdd3de; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px; margin:14px 0; }
+  .panel.tldr { border-left:4px solid var(--acc); }
+  table { border-collapse:collapse; width:100%; margin:10px 0; font-size:14px; }
+  th, td { border:1px solid var(--line); padding:7px 10px; text-align:left; vertical-align:top; }
+  th { background:#232836; color:var(--dim); font-weight:600; }
+  td code { white-space:nowrap; }
+  ul { margin:6px 0; padding-left:22px; }
+  li { margin:3px 0; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:800px){ .grid2 { grid-template-columns:1fr; } }
+  .path { color:var(--dim); font-size:13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Wathe Bots — Status Report <span class="sub">2026-12-12, ~23:40</span> <span class="badge paused">PAUSED by redero</span></h1>
+<p class="dim">Fabric addon that fills WATHE (Harpy Express murder mystery) lobbies with Carpet-based fake players
+that behave like fallible humans. Code: <code>~/projects/mods/wathebots/</code> · Docs: <code>~/Schreibtisch/Claude Docs/Wathe Bots/</code></p>
+
+<h2>0 · TL;DR</h2>
+<div class="panel tldr">
+<ul>
+  <li><b>P0 is code-complete and builds green.</b> 8 named bots spawn on the dedicated test server via
+      <code>/wathebots fill 8</code>, appear in tab list and <code>/wathebots list</code>, get tracked by phase.</li>
+  <li><b>They all suffocated on cold start.</b> Root cause found and proven: Carpet's <code>createFake</code> places the
+      player <i>asynchronously</i> (profile-fetch callback), and on a cold server the train-interior chunks are not
+      loaded yet — the bot falls through phantom air and ends up <i>embedded in the floor</i> once the chunks appear.
+      Evidence chain in §2.</li>
+  <li><b>Fix #2 (two-phase spawn) is built but not yet runtime-verified.</b> It lives in <code>build/libs</code> and in
+      the autoshot round's <code>mods/</code>; the headless test server still runs fix #1.</li>
+  <li><b>Visual harness works:</b> autoshot live mode opened the Harpy Express world on the second monitor, teleported
+      Dev into the lounge car, and KWin screenshots come out fine. Three harness gotchas documented in §4.</li>
+  <li><b>Last blocker discovered (not fixed):</b> <code>fabric.mod.json</code> says <code>"environment": "server"</code>,
+      so the mod never loads on the integrated client server — <code>/wathebots</code> is an unknown command inside the
+      autoshot game. That is why the live fill test showed nothing.</li>
+  <li><b>Policy note from redero:</b> Wathe:Extended is reference/precedent only — never a dependency, never build onto
+      it. Bots must work on vanilla WATHE alone (§5.3).</li>
+</ul>
+</div>
+
+<h2>1 · What the mod is</h2>
+<div class="grid2">
+<div class="panel">
+<h3>Architecture (decided &amp; researched)</h3>
+<ul>
+  <li>In-server Fabric addon on <b>Carpet fake players</b> (full <code>ServerPlayerEntity</code> subclass) — WATHE
+      selects, roles and shops them through its normal paths. Mineflayer rejected.</li>
+  <li>Mod id <code>wathebots</code>, MC 1.21.1 Yarn, Loom 1.13, Java 21, ARR. Deps via Modrinth Maven:
+      WATHE 1.4.1, Carpet 1.4.147, CCA 6.1.1, Fabric API — all <code>modImplementation</code>.</li>
+  <li>Bot actions call WATHE payload receivers directly with a hand-implemented
+      <code>ServerPlayNetworking.Context</code>; shop via <code>PlayerShopComponent.tryBuy(index)</code>.</li>
+  <li>Doors: <code>AllowPlayerOpenLockedDoor.EVENT</code> returns true for bots. Despawn via
+      <code>PlayerManager.remove</code> (not <code>/kill</code> — that leaves a dead body in the tab list).</li>
+  <li>Spawn point: <code>MapVariablesWorldComponent.getSpawnPos()</code> — where WATHE teleports real players.</li>
+</ul>
+</div>
+<div class="panel">
+<h3>Code layout</h3>
+<pre>src/main/java/redero/wathebots/
+  WatheBots.java          entrypoint, events, carpet rule
+  bot/BotRegistry.java    spawn queue, despawn, tick dispatch
+  bot/BotController.java  phase tracking + brain tick
+  game/WatheGameBridge.java  4 lifecycle events + door event
+  command/BotsCommand.java   /wathebots ...
+  config/BotConfig.java   names, scatter, ...</pre>
+<p class="path">Docs: RESEARCH.md · DESIGN.md · ROADMAP.md · api/wathe-integration.md (Yarn↔Mojmap cheat-sheet)</p>
+</div>
+</div>
+
+<h2>2 · The suffocation mystery (tonight's investigation)</h2>
+<p>Symptom: <code>/wathebots fill 8</code> on the cold test server → 8 bots spawn, all 8 log
+<code>suffocated in a wall</code> within ~30 s, at y=0 around <code>(-873, 0, -322)</code>.</p>
+<h3>Evidence chain</h3>
+<ul>
+  <li><b>Region-file NBT dump</b> (custom parser <code>/tmp/opencode/harpy/blockdump.py</code>, fixed for 1.21
+      sections without <code>y_offset</code> and long-array palettes): the spawn area is the <b>train interior</b>.
+      Floor top surface is <b>y=0</b> (mahogany planks at y=-1), so WATHE's <code>spawnPos.y=0</code> is a correct
+      standing height. But the columns around the spawn point are full of furniture — gold ledges, bar tables,
+      couches, doors, bookshelves at foot/head height — and a few columns are open holes with no floor at all.
+      ±2-block scatter drops bots into those columns.</li>
+  <li><b>Carpet source</b> (<code>EntityPlayerMPFake.createFake</code>): placement happens inside
+      <code>fetchGameProfile(...).whenCompleteAsync(..., server)</code> — i.e. <b>a few ticks later</b>, via
+      <code>teleportTo</code>. Between request and placement there is a window.</li>
+  <li><b>Server log:</b> every bot logged <code>[wathebots] no standing position found near (...) within 8 blocks,
+      spawning as-is</code> — the standing scan ran but saw <b>phantom air everywhere</b>, because the chunks around
+      the train were never loaded (cold server, no player nearby; unloaded chunks read as air).</li>
+  <li><b>Mechanism:</b> bot placed at y=0 into unloaded chunks → gravity pulls it down during the async window →
+      chunks load underneath → bot's bounding box intersects the floor slab → <code>checkBlockCollision</code>
+      suffocation → ~30 s to die. Both the failed scan and the deaths share this one root cause.</li>
+</ul>
+<h3>Fix attempts</h3>
+<table>
+<tr><th>Fix</th><th>What</th><th>Where deployed</th><th>Result</th></tr>
+<tr><td>#1</td><td>Upward standing scan (<code>resolveStandingPosition</code>) + <code>getChunk()</code> kick before scanning</td>
+    <td><code>run-server/mods/</code> (md5 <code>4b8667…</code>), 22:40</td>
+    <td><span class="badge bad">insufficient</span> — <code>getChunk()</code> only <i>requests</i> the async load;
+        same-tick scan still sees air; 8/8 suffocated again</td></tr>
+<tr><td>#2</td><td><b>Two-phase spawn:</b> <code>SpawnRequest</code> queue; <code>tick()</code> kicks the chunk load
+        every tick and uses the standing scan as the readiness probe; ring-scan <code>findStandingSpot</code>
+        (radius 0..2 columns, y-1..+7, block centres); <code>CHUNK_WAIT_TICKS=100</code> fallback spawns as-is</td>
+    <td><code>build/libs/</code> + autoshot round <code>mods/</code> (md5 <code>5f8c92…</code>)</td>
+    <td><span class="badge ok">builds green</span> <span class="badge paused">not yet runtime-verified</span> —
+        the live test that should have verified it was blocked by §4.3</td></tr>
+</table>
+
+<h2>3 · Test infrastructure state</h2>
+<table>
+<tr><th>Thing</th><th>State right now</th></tr>
+<tr><td>Headless test server <code>run-server/</code></td><td><b>running</b> (fix #1 jar), world "The Harpy Express",
+    RCON on 25575, offline mode. <b>8 dead bots</b> still in the list from the last cold fill.</td></tr>
+<tr><td>Autoshot live game (round <code>harpy-p0</code>)</td><td><b>running, idle</b> — Dev standing in the lounge car
+    at <code>(-873.6, ~0, -325.6)</code>, noon, daylight cycle off, no bots (mod absent, §4.3).
+    Park it with <code>autoshot stop --project … --round harpy-p0</code> whenever.</td></tr>
+<tr><td>Inbox watcher</td><td><b>stopped</b> (redero back in-session).</td></tr>
+<tr><td>Autoshot profile</td><td><code>~/projects/mods/wathebots/autoshot-profile/</code> — 7 pack jars + hardlinked
+    world copy + pack configs. The project jar is added by autoshot itself via <code>--project</code>.</td></tr>
+</table>
+
+<h2>4 · Autoshot harness — what worked, what bit</h2>
+<h3>Worked</h3>
+<ul>
+  <li>Mode A live game: <code>autoshot live --project … --profile … --round harpy-p0 --keep-game</code>; window on the
+      second monitor; steps via <code>autoshot send</code>.</li>
+  <li><code>world open "The Harpy Express"</code>, <code>settle</code>, <code>cmd gamerule/time</code>,
+      <code>tp -873.6 1 -325.6 0 0</code>, <code>shoot</code>, <code>shoot-around</code> — all OK.</li>
+  <li><b>KWin screenshot capture works on Linux</b> (jpg + contact sheets in
+      <code>build/autoshot/harpy-p0/</code>): lobby renders beautifully — mahogany car, red carpet, couches,
+      bookshelf wall, doctor4t's thank-you sign, "Players boarded: 0 / 1" HUD.</li>
+</ul>
+<h3>Gotchas (all observed tonight)</h3>
+<ul>
+  <li><b>4.1 · Explicit <code>--timeout</code> kills a live game.</b> I passed <code>--timeout 30m</code>; at 23:10 the
+      live process stopped the game mid-session ("the run took longer than 30 min"). Live games default to no timeout —
+      use a long one or none.</li>
+  <li><b>4.2 · Live mode lacks the world pre-copy.</b> <code>run.py</code> copies scenario worlds from the settings
+      source into the round's <code>saves/</code> before starting; <code>live.py</code> has no equivalent, so the first
+      <code>world open</code> failed with "no world … in saves/". Workaround applied: manual
+      <code>cp -a</code> of the profile world into <code>run-autoshot/harpy-p0/saves/</code> (survives relaunches;
+      <code>prepare()</code> only clears <code>saves/autoshot*</code>). Worth a proper fix in autoshot later.</li>
+  <li><b>4.3 · <code>environment: "server"</code> excludes the mod from the integrated server.</b> The autoshot game
+      loaded the jar but Fabric skips server-side-only mods in a client JVM → no <code>[wathebots] registry ready</code>
+      in the game log, and <code>/wathebots fill 8</code> / <code>list</code> fail with "Unknown or incomplete command".
+      <b>Open decision:</b> keep server-only (test via dedicated server / RCON) or switch to <code>"*"</code> so singleplayer
+      and autoshot mode A can test bots too. Recommendation: <code>"*"</code> (the mod is pure server-side logic anyway;
+      it just needs to load in the client JVM for integrated testing).</li>
+</ul>
+
+<h2>5 · Open queue (paused — resume in this order)</h2>
+<ul>
+  <li><b>5.1 · Verify fix #2 cold-start.</b> Copy <code>build/libs/wathebots-0.1.0.jar</code> (md5 <code>5f8c92…</code>)
+      into <code>run-server/mods/</code>, <code>./serverctl.sh restart</code>, <code>/wathebots fill 8</code>, wait 60 s,
+      <code>/wathebots list</code> → expect 8 alive, no "suffocated" lines, no "no standing position" warnings.</li>
+  <li><b>5.2 · Mod environment decision</b> (§4.3) — then a full live round is possible:
+      <code>/wathe:start wathe:murder wathe:harpy_express_night</code> with full identifiers (supporter gate!),
+      bots must physically be inside the <code>readyArea</code> box to count toward minPlayerCount 6.</li>
+  <li><b>5.3 · Wathe:Extended policy (redero, 2026-12-12):</b> the extended mod is a <b>reference/precedent only</b>
+      (its <code>FakePlayerHandler</code>, readyArea spawn fallback y=1.0). <b>Never a dependency, never build onto it.</b>
+      It may or may not be present when playing; every bot code path must work on vanilla WATHE alone.</li>
+  <li><b>5.4 · Housekeeping:</b> 8 dead bots on run-server (a restart + <code>/wathebots</code> state clears them);
+      autoshot live.py world pre-copy gap (§4.2); scenario file
+      <code>~/Schreibtisch/Claude Docs/Wathe Bots/autoshot/p0-lobby.txt</code> is written for <code>run</code> mode and
+      still usable once 5.1/5.2 pass.</li>
+  <li><b>5.5 · Then roadmap:</b> P1 movement (steering on ActionPack, stuck detection, wander in playArea) →
+      P2 role behaviors + shop + sight/memory → P3 personality/fallibility.</li>
+</ul>
+
+<h2>6 · File &amp; command map</h2>
+<table>
+<tr><th>What</th><th>Where</th></tr>
+<tr><td>Mod sources</td><td><code>~/projects/mods/wathebots/src/main/java/redero/wathebots/</code></td></tr>
+<tr><td>Built jar</td><td><code>~/projects/mods/wathebots/build/libs/wathebots-0.1.0.jar</code></td></tr>
+<tr><td>Headless test server</td><td><code>~/projects/mods/wathebots/run-server/</code> — <code>./serverctl.sh start|stop|restart|status|console</code> (setsid-detached), <code>python3 rcon.py "cmd"</code> (pw <code>wathebots-test</code>, port 25575), <code>server.log</code></td></tr>
+<tr><td>Autoshot round</td><td><code>~/projects/mods/wathebots/run-autoshot/harpy-p0/</code> (game dir) · <code>~/projects/mods/wathebots/build/autoshot/harpy-p0/</code> (shots, result.txt)</td></tr>
+<tr><td>Autoshot profile</td><td><code>~/projects/mods/wathebots/autoshot-profile/</code> (mods + saves + config)</td></tr>
+<tr><td>Reference sources</td><td><code>reference/wathe/</code>, <code>reference/carpet/</code>, <code>reference/wathe-extended/</code> (gitignored)</td></tr>
+<tr><td>Region dump tool</td><td><code>/tmp/opencode/harpy/blockdump.py</code> (+ <code>blockdump.js</code>) — NBT block dumper for the mrpack world</td></tr>
+<tr><td>Docs</td><td><code>~/Schreibtisch/Claude Docs/Wathe Bots/</code> — RESEARCH · DESIGN · ROADMAP · api/wathe-integration.md · autoshot/p0-lobby.txt · this report</td></tr>
+</table>
+
+<h3>Quick resume</h3>
+<pre># 1 · cold-start proof of fix #2 (headless)
+cp ~/projects/mods/wathebots/build/libs/wathebots-0.1.0.jar ~/projects/mods/wathebots/run-server/mods/
+cd ~/projects/mods/wathebots/run-server &amp;&amp; ./serverctl.sh restart
+python3 rcon.py "/wathebots fill 8" &amp;&amp; sleep 60 &amp;&amp; python3 rcon.py "/wathebots list"
+
+# 2 · park / relaunch the visual game
+cd ~/projects/mods/autoshot
+bin/autoshot stop  --project /home/redero/projects/mods/wathebots --round harpy-p0
+bin/autoshot live  --project /home/redero/projects/mods/wathebots \
+    --profile /home/redero/projects/mods/wathebots/autoshot-profile \
+    --round harpy-p0 --keep-game --timeout 3h
+bin/autoshot send  --project /home/redero/projects/mods/wathebots --round harpy-p0 \
+    'world open "The Harpy Express" timeout=300s ; settle ; cmd wathebots fill 8'</pre>
+
+<p class="dim" style="margin-top:34px">Report written 2026-12-12 ~23:40 · session paused on redero's instruction ·
+watcher stopped · live game idle in lobby · run-server up with fix #1 + 8 dead bots.</p>
+
+</div>
+</body>
+</html>

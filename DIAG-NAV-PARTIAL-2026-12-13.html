@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wathe Bots — Nav PARTIAL Diagnosis (2026-12-13)</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1d2026; --panel2: #23272e; --line: #333945;
+    --text: #d7dae0; --dim: #9aa1ad; --accent: #e8a33d; --green: #7ec97e;
+    --red: #e07a7a; --blue: #7aa7e0; --mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.55 system-ui, "Segoe UI", sans-serif; }
+  .wrap { max-width: 1000px; margin: 0 auto; padding: 32px 24px 80px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 40px 0 12px; color: var(--accent);
+       border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+  h3 { font-size: 15px; margin: 22px 0 8px; color: var(--blue); }
+  .sub { color: var(--dim); margin-bottom: 24px; }
+  code, .mono { font-family: var(--mono); font-size: 13px; }
+  code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+  .box { background: var(--panel); border: 1px solid var(--line);
+         border-radius: 10px; padding: 16px 20px; margin: 14px 0; }
+  .tldr { border-left: 4px solid var(--accent); }
+  .tldr b { color: var(--accent); }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 13.5px; }
+  th, td { border: 1px solid var(--line); padding: 5px 10px; text-align: left; }
+  th { background: var(--panel2); color: var(--dim); font-weight: 600; }
+  td.n { font-family: var(--mono); text-align: right; }
+  pre { background: #101216; border: 1px solid var(--line); border-radius: 8px;
+        padding: 12px 14px; overflow-x: auto; font-family: var(--mono);
+        font-size: 12.5px; line-height: 1.4; color: #c6cbd4; }
+  .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--accent); }
+  ul li, ol li { margin: 5px 0; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 10px;
+         border: 1px solid var(--line); background: var(--panel2); color: var(--dim);
+         margin-right: 6px; vertical-align: middle; }
+  .path { font-family: var(--mono); font-size: 12.5px; color: var(--dim); word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Nav PARTIAL Diagnosis — The Harpy Express</h1>
+<div class="sub">Wathe Bots · P3.5 nav stack live test · 2026-12-13 evening ·
+<span class="tag">mod fd66911</span><span class="tag">nav stack a47eb77</span><span class="tag">map: wathe 1.4.1 harpy_express_night</span></div>
+
+<div class="box tldr">
+<b>TL;DR</b> — The grid builds 100 % and A* runs in ≤1 ms, but most cross-car paths return
+<b>PARTIAL</b> because the train turns out to be a <b>two-deck structure</b>: the floor level
+(y 122/123) is chopped into ~9 segments by full-height car dividers, while a <b>continuous upper
+deck at y 125–128</b> (corridor band z −537..−535) runs through <i>every</i> divider. Floor↔deck
+links are stair/ladder structures whose cells apparently don't carry the <code>F_STEP</code> flag
+my sampling rules require for dy≠0 moves — so A* can never leave (or reach) a floor segment.
+Fix direction: classify the stair/ladder blocks correctly in <code>TrainNavGrid</code>, verify with
+a new <code>nav probe</code> command against real block states, then re-test a live round.
+</div>
+
+<h2>1. Test setup &amp; what was observed</h2>
+<div class="box">
+<ul>
+<li>Server: <span class="path">~/projects/mods/wathebots/run-server</span> (level-name <code>The Harpy Express</code>, RCON :25575).</li>
+<li>Flow: <code>./serverctl.sh restart</code> → <code>wathebots fill 10</code> → <code>wathe:start wathe:murder wathe:harpy_express_night</code>.</li>
+<li>Grid: <b>COMPLETE ~1 s after round start</b> (WATHE template clone force-loads all train chunks — no chunk-wait handling needed). 2146 walkable, 100 doors, 710 corridors, buildMs=4.</li>
+<li>Pathfinder: 29 requests / 29 runs, max 1 ms — fast, but <b>most results PARTIAL</b> (goal never popped: expansion cap or disconnected).</li>
+<li>Un-bury guard proven live: fired 3× across two rounds, always at the same entrance spot (46.5, 122.0, −537.5 area) — ignatius, Franklin, Vivian. Guard works; spawn-area noise still to judge.</li>
+</ul>
+</div>
+
+<h2>2. Map structure (redero's explanation — key context)</h2>
+<div class="box">
+<p>Vertically the map has three zones:</p>
+<ol>
+<li><b>Bottom:</b> 3 slices of landscape, displayed as a moving flow beside the train during a round — <b>client-side illusion only</b>, and the reason everyone is locked to 32 render distance.</li>
+<li><b>Middle:</b> the <b>playable train</b> (floor y=122) where the round actually happens.</li>
+<li><b>Top:</b> the <b>template train</b> — a copy of the playable train, cloned <i>down</i> over the play area on every round start as a reset
+(WATHE <code>GameFunctions.tryResetTrain()</code>: <code>resetTemplateArea</code> offset by <code>resetPasteOffset</code>).</li>
+</ol>
+<p class="warn">⚠ Consequence for the grid: any level that samples into zone 1 or zone 3 picks up phantom walkables.
+Dump evidence: content ends at y=128, y≥129 empty through the clamp (y=135) → <b>no template leakage inside the grid range</b>;
+the template sits higher up. Landscape slivers at y≤121 are nearly empty (3–5 cells) → harmless.</p>
+</div>
+
+<h2>3. Evidence</h2>
+
+<h3>3.1 Grid content per level (<code>wathebots nav &lt;y&gt;</code> dumps)</h3>
+<table>
+<tr><th>y</th><th>content</th><th>z-range</th><th>breakdown</th><th>reading</th></tr>
+<tr><td class="n">120</td><td class="n">3</td><td>−538..−534</td><td class="mono">f,B,F</td><td>under-floor noise</td></tr>
+<tr><td class="n">121</td><td class="n">~10</td><td>—</td><td class="mono">f,c,B,F</td><td>under-floor noise</td></tr>
+<tr><td class="n">122</td><td class="n">2146*</td><td>−540..−532</td><td class="mono">.,c,f,D,S</td><td><b>floor level</b> (walkable, doors, furniture)</td></tr>
+<tr><td class="n">123</td><td class="n">~1230</td><td>−540..−532</td><td class="mono">f,D,S,c</td><td>head height / door tops, 29 step-like S</td></tr>
+<tr><td class="n">124</td><td class="n">37</td><td>−539..−533</td><td class="mono">f,c,S</td><td>sparse — stair landings?</td></tr>
+<tr><td class="n">125</td><td class="n">98</td><td>−539..−533</td><td class="mono">c,f,S</td><td>upper deck starts</td></tr>
+<tr><td class="n">126</td><td class="n">269</td><td>−539..−533</td><td class="mono">f=144, c=74, S=51</td><td>upper deck structure</td></tr>
+<tr><td class="n">127</td><td class="n">490</td><td>−539..−533</td><td class="mono"><b>c=361</b>, f=90, S=39</td><td><b>upper-deck corridor</b> — the big one</td></tr>
+<tr><td class="n">128</td><td class="n">364</td><td>−537..−535</td><td class="mono"><b>S=364</b></td><td>all steps — stair band / roof access</td></tr>
+<tr><td class="n">129–137</td><td class="n">0</td><td>—</td><td>—</td><td>empty (roof; template above clamp)</td></tr>
+</table>
+<div class="sub">* 2146 = total walkable across all levels; floor level dominates.</div>
+
+<h3>3.2 Flood fill over the dumped levels (A* neighbourhood rules: 26-neighbour, dy≠0 only via S, corner-cut check)</h3>
+<p><b>Levels 120–125 only</b> (before the upper dumps): train shatters into ~9 floor segments —
+breaks at x ≈ 9, 26, 45, 57/65, 72, 113, 130, plus rear mass x −56..−35. One odd component
+(x −32..−22) climbs to y 125.</p>
+<p><b>Levels 120–128</b> (after): the picture flips —</p>
+<pre>  size= 1022  x -19..149  y 125..128   ← UPPER DECK, one connected component
+  size=  240  x 131..176  y 122..123   ← floor segment (front car)
+  size=  151  x -55..-35  y 125..128   ← rear upper section
+  size=  139  x -34..8    y 122..123   ← floor segment
+  size=  129  x 73..112   y 122..122   ← floor segment
+  size=   91  x -32..-22  y 123..126   ← STAIR REGION (climbs floor→upper, isolated!)
+  size=   55  x 27..44    y 122..123
+  size=   51  x 114..129  y 122..122
+  size=   49  x 10..25    y 122..123
+  size=   45  x 44..57    y 122..122
+  size=   17  x 58..64    y 122..122
+  size=   16  x 66..72    y 122..122</pre>
+
+<h3>3.3 The "hard break" columns are solid at floor level — but open on the upper deck</h3>
+<p>Non-<code>#</code> cells per break column across all dumped levels:</p>
+<pre>x=9  : (127,−537..−535 'c'×3) + (128,−537..−535 'S'×3)   ← ONLY upper deck
+x=26 : (122,−534 'c') + (127 'f'×3)
+x=45 : (122 'f'/'c') + (127 'c'×3) + (128 'S'×3)
+x=57 : (122,−534 'c') + (127 'c'×3) + (128 'S'×3)
+x=65 : (122,−534 'c') + (127 'c'×3) + (128 'S'×3)
+x=72 : (122,−536 'c') + (127 'c'×3) + (128 'S'×3)
+x=113: (122,−536 'c') + (127 'c'×3) + (128 'S'×3)
+x=130: (127 'c'×3) + (128 'S'×3)                        ← ONLY upper deck</pre>
+<p>Every divider column carries the upper-deck corridor (y 127) and stair band (y 128) straight
+through it, while y 122–126 is solid wall. <b>Cross-car travel happens on the upper deck</b>
+(cf. critique #10: "killer crowbar + ladder roof route" — ladders are part of the train).</p>
+
+<h2>4. Interpretation</h2>
+<div class="box">
+<ul>
+<li><b>Two decks.</b> Floor (y 122/123): compartmented cars, doors every ~6 blocks along wall rows
+(z −539/−533), some dividers full-height with no floor opening at all (x=9, x=130).
+Upper deck (y 125–128): continuous corridor spine z −537..−535 linking the whole train.</li>
+<li><b>Why PARTIAL:</b> the only floor↔deck links found are stair structures. Under the strict rule
+"dy≠0 only via <code>F_STEP</code>", the stair region at x −32..−22 (91 cells, y 123→126) climbs
+<i>but never joins</i> the 1022-cell upper-deck component (gap around x −21..−19 at y≥125), and no
+other floor segment connects upward. A* therefore stays inside its floor segment → goal in another
+segment is never popped → PARTIAL with best-partial fallback.</li>
+<li><b>Most likely root cause:</b> the actual stair/ladder blocks (WATHE custom blocks or vanilla
+ladders/scaffolding) are sampled as plain air/furniture <b>without the F_STEP flag</b>, or their
+support cells fail the ≤0.6 standable-partial rule — so vertical links are invisible to A*.
+The dump's S cells prove some steps <i>are</i> flagged; the chain is just incomplete.</li>
+</ul>
+</div>
+
+<h3>Ranked hypotheses</h3>
+<table>
+<tr><th>#</th><th>Hypothesis</th><th>How to confirm</th></tr>
+<tr><td>H1</td><td>Stair/ladder blocks lack F_STEP / walkable classification (sampling rule gap)</td><td><code>nav probe</code> at a stair column (x≈−25, x=9 z −537..−535) → real block IDs; compare against sampling rules</td></tr>
+<tr><td>H2</td><td>Goal snapping picks pockets inside the start segment (contributes to PARTIAL even where connected)</td><td>Log snapped goal vs requested goal; check PARTIAL goals' segments</td></tr>
+<tr><td>H3</td><td>Some divider doors aren't <code>DoorPartBlock</code> / BE keyName lookup misses → doorway cells impassable</td><td>Probe divider columns with doors (e.g. x=4/6 near z −539) → block + BE dump</td></tr>
+</table>
+
+<h2>5. Tooling state &amp; fixes this session</h2>
+<div class="box">
+<ul>
+<li><span class="ok">✔ committed</span> <b>Sampling-cursor rewind</b> (<code>fd66911</code>): pass ends incomplete → <code>cursor = 0</code>, unloaded-chunk columns retried. Deployed to all three jar locations; jar md5 <span class="mono">1c7484…</span> (verify with <code>md5sum</code>).</li>
+<li><span class="ok">✔ fixed</span> <b><code>run-server/rcon.py</code></b>: drains multi-packet RCON responses (vanilla splits &gt;~4 KB) with 0.4 s quiet timeout instead of reading one packet per command. File lives in git-ignored <code>run-server/</code> — not committed (by design).</li>
+<li><span class="warn">◐ written</span> <b><code>/tmp/opencode/nbtdump.py</code></b>: gzip-NBT dumper for <code>data/cardinal_world_components.dat</code> (CCA world components → playArea / resetTemplateArea / resetPasteOffset / spawnPos). <b>Fails at the root-entry loop</b> — most likely unhandled <code>TAG_IntArray</code>/<code>TAG_LongArray</code> (11/12), which AABBs plausibly use. Add both tags, re-run → exact map geometry as ground truth.</li>
+<li><span class="tag">available</span> <b>Anvil regions</b>: <code>level-name=The Harpy Express</code> confirmed; live world at run-server root <i>and</i> a pristine copy under <code>saves/</code>, both with <code>region/r.0.-1.mca</code> etc. → offline block ground truth possible without a probe command (chunk (0,−34) covers x=9, z=−536).</li>
+<li><span class="tag">dumps</span> <code>/tmp/opencode/nav{120..137}.txt</code> — grid ASCII slices (legend: <code>.</code> walkable, <code>c</code> corridor, <code>f</code> furniture, <code>D</code> door, <code>S</code> step, <code>#</code> impassable, A–Z bot overlays; x offset −140, z offset −551).</li>
+</ul>
+</div>
+
+<h2>6. Next steps</h2>
+<ol>
+<li><b>Add <code>/wathebots nav probe &lt;x&gt; [&lt;z0&gt; &lt;z1&gt;]</code></b> (BotsCommand): print block IDs + block-entity classes/keyNames for the column, y≈116..145. Build → deploy ×3 → restart.</li>
+<li><b>Probe the stair/ladder spots</b>: x≈−25 (the 91-cell stair region), x=9 &amp; x=130 (upper-deck-only dividers), z −537..−535; identify the exact blocks forming steps and any ladders.</li>
+<li><b>Fix sampling rules</b> in <code>TrainNavGrid</code>: flag those blocks (F_STEP or walkable-climb), ensure a continuous S-flagged chain floor↔upper deck; keep the ≤0.6 no-jump constraint.</li>
+<li><b>Rebuild → deploy ×3 → restart → fill 10 → new round</b>; expect COMPLETE cross-car paths, far fewer PARTIAL info logs; re-check un-bury frequency at the entrance spot.</li>
+<li><b>Fix nbtdump.py</b> (tags 11/12) and extract map variables as a cross-check of playArea/template offsets.</li>
+<li>Then commit, and move to the critique backlog sequencing: <b>#2</b> (segment starts — now trivially supported by the segment/component map above), <b>#7</b> (strict on-screen LOS), then #9+#4, #6+#8b, #3+#11, #10+#1.</li>
+</ol>
+
+<h2>7. Appendix — paths &amp; commands</h2>
+<div class="box">
+<table>
+<tr><th>What</th><th>Where</th></tr>
+<tr><td>Mod source</td><td class="path">~/projects/mods/wathebots/</td></tr>
+<tr><td>Test server</td><td class="path">~/projects/mods/wathebots/run-server/ (serverctl.sh, rcon.py, server.log)</td></tr>
+<tr><td>Live world</td><td class="path">~/projects/mods/wathebots/run-server/The Harpy Express/ (level-name; regions present)</td></tr>
+<tr><td>Pristine map copy</td><td class="path">~/projects/mods/wathebots/run-server/saves/The Harpy Express/</td></tr>
+<tr><td>WATHE reference source</td><td class="path">~/projects/mods/wathebots/reference/wathe/ (GameFunctions.tryResetTrain, MapVariablesCommand)</td></tr>
+<tr><td>Docs</td><td class="path">~/Schreibtisch/Claude Docs/Wathe Bots/ (ROADMAP.md, CRITIQUE-2026-12-13.md, DESIGN.md, this report)</td></tr>
+<tr><td>Grid dumps</td><td class="path">/tmp/opencode/nav120.txt … nav137.txt</td></tr>
+<tr><td>NBT dumper</td><td class="path">/tmp/opencode/nbtdump.py (needs tags 11/12)</td></tr>
+</table>
+<p class="mono" style="color:var(--dim)">RCON: port 25575, pw <code>wathebots-test</code> · usage <code>python3 rcon.py "wathebots nav 127"</code><br>
+Jar deploys ×3: <code>run-server/mods/</code> · Modrinth profile <code>The Last Voyage of the Harp Express/mods/</code> · <code>run-autoshot/harpp0/mods/</code></p>
+</div>
+
+<div class="sub" style="margin-top:36px">Git: <code>b3b06ee</code> baseline → <code>5f49cd</code> seat guard → <code>a47eb77</code> nav stack → <code>fd66911</code> cursor rewind. Report generated 2026-12-13 evening.</div>
+
+</div>
+</body>
+</html>

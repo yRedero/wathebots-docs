@@ -1,0 +1,27 @@
+# p0-lobby.txt — WATHE Bots P0 visual check on Harpy Express (mode A)
+# Bots spawn at WATHE's lobby spawnPos; they used to suffocate in furniture.
+world open "The Harpy Express"
+settle timeout=180s
+cmd gamerule doDaylightCycle false
+time set noon
+gui hide
+shoot 01_world_spawn
+shoot-around 02_spawn_area
+
+# fill the lobby with 8 bots at WATHE's spawn point
+cmd wathebots fill 8
+wait 5s
+shoot 03_bots_filled
+shoot-around 04_bots_around
+
+# stand for a minute (suffocation clock is ~30s) and re-check
+wait 60s
+shoot 05_after_wait
+cmd wathebots list
+
+# start a real round: murder mode, night train effect
+cmd wathe:start wathe:murder wathe:harpy_express_night
+wait 8s
+expect log "game starting"
+shoot 06_game_started
+shoot-around 07_play_area
