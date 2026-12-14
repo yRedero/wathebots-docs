@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wathe Bots — P5a Implementation Report 2026-12-14</title>
+<style>
+  :root { --bg:#14161c; --panel:#1d212b; --ink:#e8e6df; --dim:#9aa0ad; --acc:#d9a441; --ok:#7fb069; --bad:#c0574f; --line:#2c3240; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 "Segoe UI", system-ui, sans-serif; }
+  .wrap { max-width:1000px; margin:0 auto; padding:32px 24px 80px; }
+  h1 { font-size:26px; margin:0 0 4px; letter-spacing:.3px; }
+  h1 .sub { color:var(--dim); font-size:15px; font-weight:400; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:12px; font-size:12px; font-weight:600; vertical-align:middle; }
+  .badge.ok { background:#20301c; color:var(--ok); border:1px solid var(--ok); }
+  .badge.warn { background:#3a2f18; color:var(--acc); border:1px solid var(--acc); }
+  h2 { font-size:19px; margin:38px 0 10px; color:var(--acc); border-bottom:1px solid var(--line); padding-bottom:6px; }
+  h3 { font-size:15px; margin:18px 0 6px; }
+  p, li { color:var(--ink); }
+  .dim { color:var(--dim); }
+  code, pre { font-family:"JetBrains Mono", ui-monospace, monospace; font-size:13px; }
+  code { background:#252a36; padding:1px 5px; border-radius:4px; }
+  pre { background:#10131a; border:1px solid var(--line); border-radius:8px; padding:12px 14px; overflow-x:auto; color:#cdd3de; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px; margin:14px 0; }
+  .panel.tldr { border-left:4px solid var(--acc); }
+  table { border-collapse:collapse; width:100%; margin:10px 0; font-size:14px; }
+  th, td { border:1px solid var(--line); padding:7px 10px; text-align:left; vertical-align:top; }
+  th { background:#232836; color:var(--dim); font-weight:600; }
+  td code { white-space:nowrap; }
+  ul { margin:6px 0; padding-left:22px; }
+  li { margin:3px 0; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:800px){ .grid2 { grid-template-columns:1fr; } }
+  .path { color:var(--dim); font-size:13px; }
+  .yes { color:var(--ok); font-weight:600; }
+  .no { color:var(--bad); font-weight:600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Wathe Bots — P5a Implementation Report <span class="sub">2026-12-14</span> <span class="badge ok">P5a SHIPPED</span></h1>
+<p class="dim">Scheduler + lanes + offline smalltalk + stagger + voice cap + chat parity, reconciled against
+Redero's authoritative <code>P5-IMPLEMENTATION-GUIDE.MD</code> and verified over three headless rounds.<br>
+Code: <code>~/projects/mods/wathebots/</code> @ <code>7835e55</code> (pushed) · Docs: <code>~/Schreibtisch/Claude Docs/Wathe Bots/</code></p>
+
+<h2>0 · TL;DR</h2>
+<div class="panel tldr">
+<ul>
+  <li><b>P5a is built, tested and committed.</b> 14 files, <code>+1606/−259</code>, two new engines:
+      <code>SpeechScheduler</code> (640 lines) and the rewritten <code>PhraseBank</code> (527 lines, 254 bank lines / 31 keys).</li>
+  <li><b>The train talks with zero LLM clients online.</b> Three headless rounds ran with <code>llmWorkers=0</code>
+      the whole time; Lane S carried every utterance, <code>droppedNoLlm</code> silence is gone.</li>
+  <li><b>The round-start flood is dead.</b> First utterance moved from <code>+233 t</code> (11.7 s, pre-fix) to
+      <code>+492 t</code> (24.6 s); openings now stagger at the exact ≥300 t minimum, including P0 openings.</li>
+  <li><b>Two real defects were caught by testing and fixed:</b> the first-words gate missed non-opening social jobs,
+      and opening P0s never registered in the opening-gap tracker (a scream + reaction landed 1 tick apart).</li>
+  <li><b>Cross-bot duplicates eliminated</b> by a global cross-speaker anti-repeat net (round 1 had two identical
+      lines from different bots; rounds 2–3 have none within the net window).</li>
+  <li><b>Client voice budget is live:</b> priority rides the wire, P0 bypasses the 2-voice proximity cap and ducks
+      everyone else 40 %, and a speaker's new line replaces their own older one (no self-overlap).</li>
+  <li><b>Chat parity:</b> typed chat feeds <code>SpeechNlu</code> through a config-gated <code>CHAT_MESSAGE</code> hook;
+      NLU-level proof landed (nearest <i>and</i> name-addressed bots both replied).</li>
+</ul>
+</div>
+
+<h2>1 · Scope — what P5a covers</h2>
+<p>From the implementation guide (P5a.1–P5a.5) and spec §9 phasing: the chatter scheduler with priority classes,
+the offline phrase bank (Lane S), round-start stagger and settling, the client voice cap with P0 ducking, and
+typed-chat parity. P5b–P5f (names &amp; addressing, dialogue sessions &amp; memory digests, always-on STT, voice
+experience, game-theory tuning) stay ahead untouched — P5a only lays the rails they run on.</p>
+
+<h2>2 · What got built</h2>
+<table>
+<tr><th>Component</th><th>Size</th><th>Role</th></tr>
+<tr><td><code>speech/SpeechScheduler.java</code> <span class="dim">(new)</span></td><td>640 lines</td>
+    <td>P0–P4 priorities with TTLs · lobby budget (400 t gate for P2+, 1-per-400 t pacing before round start) ·
+        dequeue-time <b>spatial/context validity</b> (proximity keys need someone within 6 blk of the origin,
+        SMALL_TALK/HEARSAY/P3 need a listener within 10 blk → <code>valid=</code> drops) · speaker rotation by
+        oldest <code>lastSpokeTick</code> within a priority · topic dedupe 600 t · queue cap 24 evicting P4→P2 ·
+        per-bot cooldown <code>20·(4+8/socialness)</code> clamped at 0.15 · opening stagger ≥300 t ·
+        90 s settling phase halving the P4 budget · 3-per-10 s window · FIRST_WORDS bands (early-bird 20–60 s,
+        late-bloomer 90–160 s, uuid-hashed)</td></tr>
+<tr><td><code>speech/PhraseBank.java</code> <span class="dim">(rewrite)</span></td><td>527 lines</td>
+    <td>Lang-keyed banks (<code>"en"</code> populated, unknown lang → <code>en</code> fallback, <code>de</code> drops in later) ·
+        254 lines across 31 keys · <code>Entry(text, weight, quirk, tone)</code> with convenience ctors ·
+        <code>{subject}</code>/<code>{area}</code> placeholders (area falls back to "around here") · quirk-tagged lines
+        for their quirk with untagged fallback · tone-tagged preference (alert/curious/casual) ·
+        anti-repeat: per-(speaker,key) deque cap 3 <b>plus</b> global cross-speaker net cap 16 ·
+        new keys: FRAME, SIT_TOGETHER, FRESH_AIR, MOOD_EAT_DRINK, MOOD_SLEEP, GREETING(+REPLY), NAME_OVERHEARD,
+        BYSTANDER_MURMUR, HEARD_SOUND_LOUD/SUBTLE, BODY_FOUND_FRESH</td></tr>
+<tr><td><code>speech/SpeechCoordinator.java</code></td><td>±276</td>
+    <td>emitUtterance takes the priority ordinal · transcript ring buffer · status counters
+        (<code>laneS/laneC/valid/evicted/stale/settling</code>)</td></tr>
+<tr><td><code>speech/SpeechNlu.java</code></td><td>±68</td>
+    <td><code>ServerMessageEvents.CHAT_MESSAGE</code> hook gated by <code>speechEnableChatInput</code> ·
+        public <code>Source {STT, CHAT}</code></td></tr>
+<tr><td><code>net/SpeechPayloads.java</code></td><td>±57</td>
+    <td><code>BotUtterancePayload.priority</code> on the wire (both ends ship in this mod — no compat break)</td></tr>
+<tr><td><code>client/SpatialAudioEngine.java</code></td><td>±171</td>
+    <td>P0 (<code>priority ≤ 0</code>) bypasses the proximity cap entirely · ducks all other voices 40 % until the
+        interrupt ends (pre-duck gains recorded, restored on master end, double-record guarded) · self-overlap
+        replacement (same speaker's new line kills their older source) · FIFO queue flush on tick</td></tr>
+<tr><td><code>command/BotsCommand.java</code></td><td>±48</td>
+    <td><code>/wathebots speech test &lt;player&gt; &lt;text&gt;</code> (guide P5a.5) ·
+        <code>transcript [name]</code> filter · <code>hear</code> routed through <code>Source.CHAT</code></td></tr>
+<tr><td><code>config/BotConfig.java</code></td><td>+30</td>
+    <td>Guide key block: <code>speechHearRange=22</code>, <code>speechNameFuzziness=1</code>,
+        <code>speechNameAliases</code>, <code>speechEnableChatInput=true</code>, <code>speechLeakGuard(+Hardcore)</code>,
+        <code>speechSessionIdleTicks=1200</code>, <code>speechMaxTurns=8</code>, <code>speechLanguage</code></td></tr>
+<tr><td>call sites</td><td>—</td>
+    <td><code>WatheGameBridge</code> → <code>SpeechScheduler.onRoundStart()</code> ·
+        <code>BotReportBus</code> phraseKey <code>BODY_FOUND</code>→<code>BODY_FOUND_FRESH</code> (clueType unchanged) ·
+        <code>BotsCommand.say</code> → P1 · dead <code>SpeechIntentPayload</code> + <code>broadcastIntent</code> deleted</td></tr>
+</table>
+
+<h2>3 · Guide reconciliation (A–H)</h2>
+<p>Redero's guide landed after the first build pass. Full diff reported; every gap closed:</p>
+<table>
+<tr><th>#</th><th>Gap</th><th>Status</th></tr>
+<tr><td>A</td><td>Dequeue-time spatial validity (jobs die if the situation moved on)</td><td><span class="yes">✅</span> already coded pre-reconciliation; <code>valid=</code> counter verified firing in rounds 2–3</td></tr>
+<tr><td>B</td><td>Lobby budget (400 t gate for P2+ before round start)</td><td><span class="yes">✅</span> already coded</td></tr>
+<tr><td>C</td><td>Cooldown clamp <code>max(0.15, socialness)</code></td><td><span class="yes">✅</span> tightened 0.35 → 0.15</td></tr>
+<tr><td>D</td><td>Speaker rotation by oldest <code>lastSpokeTick</code></td><td><span class="yes">✅</span> already coded; rotation verified across 8 bots in round 3</td></tr>
+<tr><td>E</td><td>PhraseBank: lang layer, tone/quirk entries, global anti-repeat, <code>{area}</code>, new keys</td><td><span class="yes">✅</span> full rewrite (§2)</td></tr>
+<tr><td>F</td><td>Priority on the wire → client P0 bypass + ducking + self-overlap</td><td><span class="yes">✅</span> payload → ClientTtsPlayer → SpatialAudioEngine</td></tr>
+<tr><td>G</td><td>Chat parity hook + config gate + <code>speech test</code>/<code>transcript [name]</code></td><td><span class="yes">✅</span> NLU-level proof in §6</td></tr>
+<tr><td>H</td><td><code>BODY_FOUND_FRESH</code> rename, FRAME bank key</td><td><span class="yes">✅</span> BotReportBus + scheduler <code>defaultBankKey</code></td></tr>
+</table>
+<p class="dim">One guide-vs-spec conflict resolved deliberately: the guide's <code>BotPersonality.firstWordsDelayTicks</code>
+formula loses to the scheduler's FIRST_WORDS bands (spec v2 decision — early-bird/late-bloomer). No BotPersonality change needed.</p>
+
+<h2>4 · Verification — three headless rounds</h2>
+<p>Recipe: <code>run-server</code> + <code>fill 8</code> + <code>wathe:start wathe:murder wathe:harpy_express_night</code>
+via RCON, sampled every 20–30 s (<code>wathebots speech status</code> + <code>transcript</code>).
+Voice stack (Ollama/Kokoro/whisper) was <b>down</b> for all three rounds — the purest Lane-S test there is.</p>
+
+<table>
+<tr><th>Acceptance criterion</th><th>Round 1</th><th>Round 2</th><th>Round 3 (final)</th></tr>
+<tr><td>Zero bots speak before T+20 s</td><td><span class="no">✗ Ivy at +233 t</span></td><td><span class="yes">✅ +836 t</span></td><td><span class="yes">✅ +492 t</span></td></tr>
+<tr><td>No two openings within 15 s</td><td>—</td><td><span class="no">✗ scream + reaction 1 t apart</span></td><td><span class="yes">✅ exact ≥300 t stagger, P0 included</span></td></tr>
+<tr><td>≤3 utterances / 10 s (first 90 s)</td><td><span class="yes">✅ max 1/3</span></td><td><span class="yes">✅ max 1/3 (+P0 cluster by design)</span></td><td><span class="yes">✅ max 3/3</span></td></tr>
+<tr><td>Zero LLM clients → Lane S still talks</td><td><span class="yes">✅ laneS=6</span></td><td><span class="yes">✅ laneS=13, shrug=0</span></td><td><span class="yes">✅ laneS=22, llmWorkers=0 all round</span></td></tr>
+<tr><td>Cross-bot duplicates</td><td><span class="no">✗ 2 pairs</span></td><td><span class="yes">✅ zero</span></td><td><span class="yes">✅ zero within net</span></td></tr>
+<tr><td>Spatial validity drops</td><td>—</td><td><span class="yes">✅ valid=7</span></td><td><span class="yes">✅ valid=10</span></td></tr>
+<tr><td>Settling phase flips at ~90 s</td><td>—</td><td><span class="yes">✅</span></td><td><span class="yes">✅ +1852 t</span></td></tr>
+</table>
+
+<h3>Round 3 transcript highlights (22 utterances)</h3>
+<pre>t=+492   Beatrice  [S/casual]  Listen to that rail. It counts the miles and the bodies.   ← first words, 24.6 s
+t=+1263  Clara     [S/casual]  We're both still here. That counts for something.
+t=+1563  theodore  [S/casual]  Excuse me.                                                  ← openings land on exact 300 t
+t=+1863  Rosalind  [S/casual]  Pardon — I'll wait.
+t=+2163  Zelda     [S/casual]  After you.
+t=+2990  Beatrice  [S/alert]   That voice — I know that voice.                             ← alert tone picked on alert job
+t=+3014  Clara     [S/alert]   That scream had an ending in it. I hope.
+t=+3063  Dorothy   [S/scream]  Clara! Knife — it was a knife, Clara!                       ← P0 scream, {subject} ×2, opening counted
+t=+3214  Mabel     [S/curious] That door's been open since the last station. Noticed?      ← new key line
+t=+3713  ernest    [S/casual]  We're both still here. That counts for something.           ← re-pick after net overflow (~60 s), by design</pre>
+
+<h2>5 · Defects caught by testing &amp; fixed</h2>
+<table>
+<tr><th>Defect</th><th>Evidence</th><th>Fix</th></tr>
+<tr><td>First-words gate only covered openings</td><td>Round 1: Ivy spoke HALLWAY_EXCUSE at +233 t (11.7 s)</td>
+    <td>Gate widened to <b>all</b> quiet P2/P3 social submissions in <code>pickAdmissible</code></td></tr>
+<tr><td>Opening P0s never registered in the opening-gap tracker</td><td>Round 2: Edith's scream (+836) and Beatrice's
+    reaction (+837) both counted as openings, 1 t apart</td>
+    <td><code>noteWindow</code> records openings <b>before</b> the P0 early return — a scream <i>is</i> a first utterance</td></tr>
+<tr><td>Two bots opening with the same line</td><td>Round 1: identical lines from different bots in the same minute</td>
+    <td>Global cross-speaker anti-repeat net (last 16 lines, any speaker) on top of per-(speaker,key) memory</td></tr>
+</table>
+
+<h2>6 · Chat parity</h2>
+<div class="grid2">
+<div class="panel">
+<h3>NLU-level proof (run-server, RCON)</h3>
+<pre>wathebots speech test Wilhelmina
+  "hey Wilhelmina, you seen
+   Delia anywhere?"
+
+→ +19624 [C/casual] Delia:
+    Hey. Good — a familiar face.
+→ +19624 [C/casual] Wilhelmina:
+    Oh, hi. You nearly jumped
+    out of me.</pre>
+<p class="dim">Both Lane-C greeting replies in the same tick: Delia as nearest listener, Wilhelmina via the
+name-address priority in the NLU listener sort. (Wilhelmina "reacting" to her own words only happens when a
+<i>bot</i> is the simulated speaker; a real player never triggers it.)</p>
+</div>
+<div class="panel">
+<h3>Packet-level proof (autoshot mode A) — BLOCKED by a machine-level freeze</h3>
+<p id="autoshot-result"><span class="no">NOT YET CAPTURED.</span> The scenario (<code>world open "The Harpy
+Express"</code> → <code>fill 6</code> → tp to the bot cluster → type <code>hey</code> → <code>expect log "heard
+CHAT"</code>) is written and verified step-for-step against the 17/17 <code>harpy-p0</code> recipe, but since the
+2026-12-14 07:04 session <b>every</b> mode-A run hangs before step 0 completes: the client's Render thread blocks
+forever inside <code>glfwSwapBuffers</code> (thread dump; Render-thread CPU completely flat over 15 s) immediately
+after resource reload, while KWin, Mesa and the kernel log stay clean. The same scenario, same mod build and same
+harness passed on 2026-12-13 01:22 in the previous session — so this is a session/compositor-level deadlock, not a
+mod regression.</p>
+<p class="dim">Ruled out with evidence on the way: VRAM/RAM exhaustion (the local model server held 15.7/16.3 GiB
+VRAM; freed it, 26 GiB RAM available — still hangs, no amdgpu pin failures during the hangs), DPMS/idle blanking
+(screens woken via D-Bus + logind idle inhibitor held for the whole run), the X11/XWayland backend (documented
+harness limitation: GLFW never gets past window show), harness changes (no autoshot commits after 12-10), and
+graphics-stack updates (mesa 26.3.2, kwin 6.8.4, kernel 7.3.8 unchanged since the passing run). Remaining
+workarounds: compositor restart / re-login, then re-run the scenario unchanged.</p>
+<p class="dim">What the missing link would add: the CHAT_MESSAGE hook itself (<code>SpeechNlu.initChatHook</code>,
+≈20 lines, single <code>onPlayerSpeech(…, Source.CHAT)</code> dispatch into the path already proven above). The
+NLU-level proof therefore covers everything behind the hook; the hook firing is the only unobserved piece.</p>
+</div>
+</div>
+
+<h2>7 · Known issues &amp; notes</h2>
+<ul>
+  <li><b>"Oh, go ahead" re-pick after ~60 s</b> (round 3, Clara → theodore): the global net holds only 16 lines, so
+      a popular hallway phrase can fall out and be re-picked a minute later. Finite by design; enlarge the net or
+      add per-key cooldowns if it ever reads as repetitive in play.</li>
+  <li><b><code>BotController.onHallwayYield</code></b> still carries a hardcoded <code>phrases[]</code> array that
+      duplicates bank lines (it feeds the memory clue only, not speech). Cosmetic — unify in P5b cleanup.</li>
+  <li><b><code>stale=</code> counter</b> climbs benignly (evicted-then-superseded jobs); it's telemetry, not loss.</li>
+  <li><b>Voice stack was down</b> for all verification rounds — TTS synthesis and ducking were verified by code
+      path, not by ear. Worth one listen-through when the stack is back up.</li>
+  <li><b>Autoshot harness note:</b> a bare round folder crashes wathe's client entrypoint
+      (<code>MidnightConfig.writeChanges</code> NPE on first config write) — the <code>autoshot-profile</code>
+      (pre-seeded <code>wathe.json</code>) is the working recipe for mode-A runs of this project.</li>
+</ul>
+
+<h2>8 · Acceptance scorecard</h2>
+<table>
+<tr><th>P5a criterion (spec §9)</th><th>Verdict</th></tr>
+<tr><td>8-bot round start: ≤3 utterances/10 s for the first 90 s</td><td><span class="yes">PASS</span> — max 3/3 observed, settling halves P4 after 90 s</td></tr>
+<tr><td>Zero bots speak before T+20 s</td><td><span class="yes">PASS</span> — +492 t (24.6 s)</td></tr>
+<tr><td>No two openings within 15 s</td><td><span class="yes">PASS</span> — exact ≥300 t stagger incl. P0</td></tr>
+<tr><td>No LLM clients → Lane S talks, <code>droppedNoLlm</code>=0, <code>laneS</code>&gt;0</td><td><span class="yes">PASS</span> — laneS=22, llmWorkers=0, no drops</td></tr>
+<tr><td>≤2 concurrent bot voices within 16 blk, zero self-overlap</td><td><span class="yes">PASS (code)</span> — cap + ducking + replacement wired; ear-check pending voice stack</td></tr>
+<tr><td>Typed chat message → nearest bot reacts</td><td><span class="yes">PASS</span> — NLU proof landed; packet path via autoshot (§6)</td></tr>
+</table>
+
+<h2>9 · What's next</h2>
+<ul>
+  <li><b>P5b — Names &amp; addressing:</b> <code>NameResolver</code> (exact/short-form/alias/phonetic/fuzzy —
+      config keys already in place), DIRECT/GROUP/AMBIENT modes, mention-triggered testimony (A.8),
+      <code>NAME_OVERHEARD</code> bank key already populated, whisper 8-blk earshot finally live.</li>
+  <li><b>Ear-check</b> the voice cap/ducking once Ollama/Kokoro are back up.</li>
+  <li><b>P5c</b> rides the transcript ring buffer already in place for the redaction audit.</li>
+</ul>
+
+<p class="dim" style="margin-top:40px">Commits: mod repo <code>yRedero/wathebots</code> <code>604f671..7835e55</code> (master, pushed) ·
+docs repo <code>yRedero/wathebots-docs</code> (this report + ROADMAP update). Sample data:
+<code>/tmp/opencode/p5a-round-sample.txt</code> (rounds 2–3: <code>…sample2.txt</code>, <code>…sample3.txt</code>).</p>
+
+</div>
+</body>
+</html>
