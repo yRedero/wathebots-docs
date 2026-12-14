@@ -199,7 +199,7 @@ Round totals: **181 wall-rescues, 234 stuck-snaps, 4 kills** (Cecil, silas, June
 
 ## §6 Autoshot client round (p5b2) — completed 2026-12-14 21:48–22:09
 
-Driver `/tmp/opencode/p5b2-driver.sh`, scenario `/tmp/opencode/p5b2.txt`, shots `~/projects/mods/wathebots/build/autoshot/p5b2/*.jpg` (+ `bright/` gamma variants), full client log `…/p5b2/game.log`, result `…/p5b2/result.txt`. Profile config `autoshot-profile/config/wathebots-client.json` (Redero's live settings + `phraseHudShowBots:true`). 44 steps: **41 OK, 2 expect-FAIL (F8), 1 shoot-timeout** (20-min cap hit on the last shot only).
+Driver `/tmp/opencode/p5b2-driver.sh`, scenario `/tmp/opencode/p5b2.txt`, shots `~/projects/mods/wathebots/build/autoshot/p5b2/*.jpg` (+ `bright/` gamma variants), full client log `…/p5b2/game.log`, result `…/p5b2/result.txt`. **Courier copies for Gemini:** `EVIDENCE-P5B2/` next to this doc (the 4 key shots, `result.txt`, 400-line gamelog tail). Profile config `autoshot-profile/config/wathebots-client.json` (Redero's live settings + `phraseHudShowBots:true`). 44 steps: **41 OK, 2 expect-FAIL (F8), 1 shoot-timeout** (20-min cap hit on the last shot only).
 
 **Round facts:** 6 bots (Boris, Edith, Wilhelmina, Alfred, Georgie, Katherine); roles: **Georgie = killer**, **Wilhelmina = vigilante**, rest civilian; all `[IN_GAME]` on the train. WATHE round clock counts down top-center (`09:39` → `09:25` between shots) ✓.
 

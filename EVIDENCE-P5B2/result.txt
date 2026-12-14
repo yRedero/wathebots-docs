@@ -1,0 +1,45 @@
+1 OK world open "The Harpy Express" timeout=300s -- world The Harpy Express
+2 OK settle -- settled in 2 s (566 sections)
+3 OK cmd gamerule doDaylightCycle false -- Gamerule doDaylightCycle is now set to: false
+4 OK time noon -- Set the time to 6000
+5 OK cmd wathebots debugclues on -- debugClues = true
+6 OK cmd wathebots spawn Boris -- Spawning bot 'Boris'...
+7 OK wait 2s
+8 OK cmd wathebots fill 5 -- Spawning 5/5 bots...
+9 OK wait 25s
+10 OK cmd wathebots list -- Wathe Bots (6): / Boris [LOBBY] @ -914 1 -362 / Edith [LOBBY] @ -915 1 -361 / Wilhelmina [LOBBY] @ -917 1 -359 / Alfred [LOBBY] @ -918 1 -359 / Georgie [LOBBY] @ -914 1 -362 / Katherine [LOBBY] @ -914 1 -361
+11 OK tp -910 2 -358 110 10 -- Teleported Dev to -909.500000, 2.000000, -357.500000
+12 OK settle -- settled in 1 s (571 sections)
+13 OK shoot 01-bots-lobby -- shots 01-bots-lobby
+14 OK cmd wathe:start wathe:murder wathe:harpy_express_night
+15 OK wait 20s
+16 OK settle -- settled in 1 s (4429 sections)
+17 OK cmd wathebots list -- Wathe Bots (6): / Boris [IN_GAME] role=civilian @ 16 122 -537 / Edith [IN_GAME] role=civilian @ 48 122 -536 / Wilhelmina [IN_GAME] role=vigilante @ 25 122 -534 / Alfred [IN_GAME] role=civilian @ 9 122 -534 / Georgie [IN_GAME] role=killer @ 23 122 -534 / Katherine [IN_GAME] role=civilian @ 49 122 -535
+18 OK shoot 02-round-start-train -- shots 02-round-start-train
+19 OK cmd wathebots hudtest -- Triggered phrase HUD test.
+20 OK wait 2s
+21 OK shoot 03-hudtest-a -- shots 03-hudtest-a
+22 OK wait 2s
+23 OK shoot 03-hudtest-b -- shots 03-hudtest-b
+24 OK type "Kenneth, where were you?"
+25 OK key enter
+26 OK wait 10s
+27 OK shoot 04-typed-address -- shots 04-typed-address
+28 FAIL expect log "heard CHAT" -- not met: log heard CHAT
+29 OK type "Shoot Kenneth!"
+30 OK key enter
+31 OK wait 10s
+32 OK shoot 05-persuasion -- shots 05-persuasion
+33 FAIL expect log "persuasion:" -- not met: log persuasion:
+34 OK wait 150s
+35 OK cmd wathebots speech status -- Speech: llmWorkers=1 queued=0 pending=0 | laneS=6 laneC disp=0 done=0 shrug=0 | window=0/3 evicted=0 stale=1 valid=14 settling=false | addr d=0 g=0 a=0 unresolvedNames=0[none] testimony=0 murmur=0
+36 OK shoot 06-soak-1 -- shots 06-soak-1
+37 OK wait 150s
+38 OK cmd wathebots memory Boris -- Boris memory: sightings=5 suspects=0 lowCred=0 clues=4 / [SMALL_TALK] Edith — small talk (0.50) / [SMALL_TALK] Edith — small talk (0.50) / [SMALL_TALK] Katherine — small talk (0.50) / [BODY_FOUND] body — There's a dead body near x=8! (0.90)
+39 OK wait 150s
+40 OK cmd wathebots nav -- Nav grid: 371x18x31 over x -140..230, z -551..-521 — sampled 11501/11501 columns (100%) COMPLETE / walkable=2373 doors=100 corridors=854 buildMs=1 / Pathfinder: requests=227 runs=224 skippedStale=0 avg=0ms max=2ms
+41 OK shoot 07-soak-2 -- shots 07-soak-2
+42 OK wait 150s
+43 OK cmd wathebots speech transcript -- Transcript (last 12, now=96246816, roundStart=96233833): / t=96234628 (+795) [S/casual] Georgie ROUND_START: All aboard. Try not to die before the next station. / t=96234928 (+1095) [S/alert] Alfred BODY_FOUND_FRESH: Stop everyone — there's a corpse just ahead. / t=96235350 (+1517) [S/alert] Boris BODY_FOUND_FRESH: Eyes on the body, then on each other. That's the order. / t=96235350 (+1517) [S/curious] Georgie HEARD_BODY: Heavy drop. Luggage doesn't land like that. / t=96235953 (+2120) [S/casual] Edith ROUND_START: First stop's a while off. Might as well be civil about it. / t=96236735 (+2902) [S/casual] Katherine SMALL_TALK_VOUCHED: We're both still here. That counts for something. / t=96239833 (+6000) [S/nervous] Georgie ENDGAME: Down to who, what...? / t=96241033 (+7200) [S/nervous] Katherine ENDGAME: Whoever's left grinning — enjoy it while it lasts. / t=96242233 (+8400) [S/nervous] Georgie ENDGAME: This close to the end, anybody could turn on anybody. / t=96243433 (+9600) [S/nervous] Katherine ENDGAME: Down to the final act. Mind your lines. / t=96244633 (+10800) [S/nervous] Georgie ENDGAME: The list gets shorter. Not comfort, but something. / t=96245833 (+12000) [S/nervous] Katherine ENDGAME: Fewer cars lit every round. Cozy, in a coffin way.
+44 FAIL shoot 08-soak-3 -- the run took longer than 20 min (no window capture: window capture needs Windows)
+FAIL 28: expect log "heard CHAT" -- not met: log heard CHAT
