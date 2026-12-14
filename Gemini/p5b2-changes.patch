@@ -1,0 +1,3187 @@
+diff --git a/src/main/java/redero/wathebots/bot/BotController.java b/src/main/java/redero/wathebots/bot/BotController.java
+index 7815536..a8d179a 100644
+--- a/src/main/java/redero/wathebots/bot/BotController.java
++++ b/src/main/java/redero/wathebots/bot/BotController.java
+@@ -94,13 +94,22 @@ public class BotController {
+     // Exterior roof-climb / ledge-ambush state machine
+     private enum RoofPhase {
+         NONE, APPROACH_INSIDE, OPEN_DOOR, STEP_OUTSIDE, SLIDE_TO_LADDER, CLIMB_LADDER,
+-        STEP_ONTO_ROOF, STEP_TO_GANGWAY, STEP_TO_CENTER, AMBUSH_LEDGE
++        STEP_ONTO_ROOF, STEP_TO_GANGWAY, STEP_TO_CENTER, AMBUSH_LEDGE, AMBUSH_STRIKE
+     }
+     private RoofPhase roofPhase = RoofPhase.NONE;
+     private TrainNavGrid.RoofRoute roofRoute;
+     private boolean roofForceOpen;
+     private boolean roofAmbushOnly;
+     private int roofTimerTicks;
++    private UUID ambushTargetId;
++
++    // Item 5.2 / 5.4: explicit held-item window & contraband watchdog
++    private int allowHeldItemTicks;
++    private int contrabandHeldNoWindowTicks;
++    private int watchdogCooldownTicks;
++
++    // Item 6.2: per-target cooldown for SAW_OUTSIDE suspicion clues
++    private final Map<UUID, Long> outsideSpotCooldown = new HashMap<>();
+ 
+     // LLM-driven social/investigation directives (from [ACTION:...] tags)
+     private UUID llmFollowId;
+@@ -145,6 +154,11 @@ public class BotController {
+         };
+         this.steering.setGaitAmplitude(gaitAmp);
+         this.steering.setOnHallwayYield(this::onHallwayYield);
++        this.steering.setOnRequestRepath(() -> {
++            Vec3d t = steering.target();
++            if (t != null) moveTo(t, false);
++        });
++        this.steering.setOnEquipKey(() -> requestHoldItem(12));
+         // Hash-seeded idle offsets so 8 bots never glance/small-talk on the same tick.
+         this.nextIdleLookTick = this.random.nextInt(95);
+         this.nextSocialTalkTick = 40 + this.random.nextInt(200);
+@@ -174,6 +188,11 @@ public class BotController {
+         this.roofPhase = RoofPhase.NONE;
+         this.roofRoute = null;
+         this.roofTimerTicks = 0;
++        this.ambushTargetId = null;
++        this.allowHeldItemTicks = 0;
++        this.contrabandHeldNoWindowTicks = 0;
++        this.watchdogCooldownTicks = 0;
++        this.outsideSpotCooldown.clear();
+         this.llmFollowId = null;
+         this.llmFollowTicks = 0;
+         this.llmInvestigatePos = null;
+@@ -187,7 +206,7 @@ public class BotController {
+         this.tenseWithUuid = null;
+         AsyncPathfinder.cancel(bot.getUuid());
+         this.steering.stop();
+-        redero.wathebots.game.WatheActions.selectEmptyHand(bot);
++        redero.wathebots.game.WatheActions.enforceEmptyHand(bot, role != null && role.canUseKiller());
+         // stagger first move so all bots don't bolt on the exact same tick
+         this.pauseTicks = 20 + random.nextInt(60);
+ 
+@@ -318,6 +337,7 @@ public class BotController {
+         if ((age + scanOffset) % SIGHT_SCAN_INTERVAL == 0) {
+             memory.scan(bot, bot.getServerWorld().getTime());
+         }
++        tickEmptyHandGuard();
+         if (age >= nextLobbyLookTick) {
+             float yaw = bot.getYaw() + (random.nextFloat() - 0.5f) * 75.0f;
+             float pitch = (random.nextFloat() - 0.5f) * 16.0f;
+@@ -329,9 +349,15 @@ public class BotController {
+     }
+ 
+     private void tickInGame() {
++        // Item 3.4: proactive wall-suffocation rescue (runs every tick, cheap grid check)
++        guardAgainstWallSuffocation();
++        // Item 5.2: per-tick empty-hand enforcement & watchdog
++        tickEmptyHandGuard();
++
+         // Periodic LOS perception scan (staggered across bots)
+         if ((age + scanOffset) % SIGHT_SCAN_INTERVAL == 0) {
+             memory.scan(bot, bot.getServerWorld().getTime());
++            checkOutsideSuspicion();
+             updateIsolationAlert();
+             checkOpenExteriorDoorCuriosity();
+         }
+@@ -558,6 +584,7 @@ public class BotController {
+                 boolean wantDrink = activityGoal == ActivityGoal.DRINK;
+                 if (consumeTicks > 0) {
+                     consumeTicks--;
++                    requestHoldItem(4);
+                     if (!bot.isUsingItem()) {
+                         var act = bot.getMainHandStack().getUseAction();
+                         if (act == net.minecraft.util.UseAction.EAT || act == net.minecraft.util.UseAction.DRINK) {
+@@ -590,6 +617,7 @@ public class BotController {
+                     NavTargets.interactBlock(bot, targetTaskPos);
+                     var act = bot.getMainHandStack().getUseAction();
+                     if (act == net.minecraft.util.UseAction.EAT || act == net.minecraft.util.UseAction.DRINK) {
++                        requestHoldItem(14);
+                         bot.setCurrentHand(net.minecraft.util.Hand.MAIN_HAND);
+                         consumeTicks = 50;
+                         memory.addClue(wantDrink ? "DRINK" : "EAT", name, "x=" + bot.getBlockX(),
+@@ -812,7 +840,12 @@ public class BotController {
+     }
+ 
+     public boolean isAmbushingLedge() {
+-        return roofPhase == RoofPhase.AMBUSH_LEDGE;
++        return roofPhase == RoofPhase.AMBUSH_LEDGE || roofPhase == RoofPhase.AMBUSH_STRIKE;
++    }
++
++    public boolean isRoofAmbushActive() {
++        return roofPhase != RoofPhase.NONE
++                && (roofAmbushOnly || roofPhase == RoofPhase.AMBUSH_LEDGE || roofPhase == RoofPhase.AMBUSH_STRIKE);
+     }
+ 
+     public TrainNavGrid.RoofRoute activeRoofRoute() {
+@@ -823,7 +856,9 @@ public class BotController {
+         roofPhase = RoofPhase.NONE;
+         roofRoute = null;
+         roofTimerTicks = 0;
++        ambushTargetId = null;
+         steering.holdStill();
++        redero.wathebots.game.WatheActions.enforceEmptyHand(bot, role != null && role.canUseKiller());
+     }
+ 
+     private void tickRoofRoute() {
+@@ -838,11 +873,15 @@ public class BotController {
+             abortRoofRoute();
+             return;
+         }
+-        // Global timeout (30s for climb, 45s for ambush)
+-        int maxTicks = roofPhase == RoofPhase.AMBUSH_LEDGE ? 900 : 600;
++        // Item 4.2: clean 22s (440t) timeout for ambush phases, 30s (600t) for climbs
++        boolean wasAmbush = (roofPhase == RoofPhase.AMBUSH_LEDGE || roofPhase == RoofPhase.AMBUSH_STRIKE);
++        int maxTicks = wasAmbush ? 440 : 600;
+         if (roofTimerTicks > maxTicks) {
+             LOGGER.info("[wathebots] {} roof route timed out in phase {} at {}", name, roofPhase, bot.getPos());
+             abortRoofRoute();
++            if (wasAmbush && behavior instanceof KillerBehavior kb) {
++                kb.onRoofAmbushFinished(this);
++            }
+             return;
+         }
+ 
+@@ -890,6 +929,7 @@ public class BotController {
+                         if (be instanceof dev.doctor4t.wathe.block_entity.DoorBlockEntity doorBe) {
+                             if (redero.wathebots.game.WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
+                                     && !bot.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)) {
++                                requestHoldItem(14);
+                                 redero.wathebots.game.WatheActions.tryCrowbarDoor(bot, roofRoute.doorPos());
+                             } else if (roofForceOpen) {
+                                 doorBe.toggle(false);
+@@ -979,24 +1019,27 @@ public class BotController {
+             case AMBUSH_LEDGE -> {
+                 steering.holdStill();
+                 steering.face(doorCenter);
+-                // Tucked beside the doorway on the outside bar: ambush lone investigators,
+-                // or escape straight up the ladder to the roof if a group arrives!
++                // Item 4.3: ambush lone investigators within 3.8 blk with LOS → AMBUSH_STRIKE,
++                // or escape straight up the ladder to the roof if 2+ players arrive!
+                 if (role != null && role.canUseKiller()) {
+                     var world = bot.getServerWorld();
+-                    var killers = GameWorldComponent.KEY.get(world).getAllKillerTeamPlayers();
++                    GameWorldComponent game = GameWorldComponent.KEY.get(world);
++                    boolean ffa = game.getGameMode() == dev.doctor4t.wathe.api.WatheGameModes.SECRET_MURDER
++                            || game.getGameMode() == dev.doctor4t.wathe.api.WatheGameModes.LOOSE_ENDS;
++                    var killers = ffa ? java.util.Set.<UUID>of() : game.getAllKillerTeamPlayers();
+                     int nearbyEnemies = 0;
+                     ServerPlayerEntity loneTarget = null;
+                     for (ServerPlayerEntity other : world.getPlayers()) {
+                         if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+                         if (killers.contains(other.getUuid())) continue;
+-                        double dSq = other.squaredDistanceTo(bot);
+-                        if (dSq <= 4.5 * 4.5 && bot.canSee(other)) {
++                        double dDoorSq = other.squaredDistanceTo(doorCenter);
++                        double dBotSq = other.squaredDistanceTo(bot);
++                        if ((dBotSq <= 4.5 * 4.5 || dDoorSq <= 3.8 * 3.8) && bot.canSee(other)) {
+                             nearbyEnemies++;
+-                            if (dSq <= 3.2 * 3.2) loneTarget = other;
++                            if (dDoorSq <= 3.8 * 3.8 || dBotSq <= 3.8 * 3.8) loneTarget = other;
+                         }
+                     }
+                     if (nearbyEnemies >= 2) {
+-                        // Too many investigators — escape up the ladder to the roof!
+                         roofAmbushOnly = false;
+                         roofPhase = RoofPhase.CLIMB_LADDER;
+                         roofTimerTicks = 0;
+@@ -1004,11 +1047,46 @@ public class BotController {
+                         return;
+                     }
+                     if (loneTarget != null) {
+-                        if (redero.wathebots.game.WatheActions.tryStab(bot, loneTarget)
+-                                || redero.wathebots.game.WatheActions.tryShoot(bot, loneTarget)) {
+-                            abortRoofRoute();
+-                            return;
++                        ambushTargetId = loneTarget.getUuid();
++                        requestHoldItem(24);
++                        redero.wathebots.game.WatheActions.equipFromInventory(bot, s -> s.isOf(WatheItems.KNIFE));
++                        roofPhase = RoofPhase.AMBUSH_STRIKE;
++                        roofTimerTicks = 0;
++                        LOGGER.info("[wathebots] {} ambush striking {} from ledge!", name, loneTarget.getName().getString());
++                        return;
++                    }
++                }
++            }
++            case AMBUSH_STRIKE -> {
++                ServerPlayerEntity target = ambushTargetId != null
++                        ? bot.getServer().getPlayerManager().getPlayer(ambushTargetId) : null;
++                if (target == null || !target.isAlive() || target.isSpectator()
++                        || target.squaredDistanceTo(bot) > 6.0 * 6.0) {
++                    redero.wathebots.game.WatheActions.enforceEmptyHand(bot, true);
++                    roofAmbushOnly = false;
++                    roofPhase = RoofPhase.CLIMB_LADDER;
++                    roofTimerTicks = 0;
++                    ambushTargetId = null;
++                    return;
++                }
++                requestHoldItem(12);
++                steering.face(target.getEyePos());
++                // Step inward past the ledge toward insideStand / target
++                Vec3d stepGoal = bot.squaredDistanceTo(target) > 2.4 * 2.4
++                        ? roofRoute.insideStand().toCenterPos()
++                        : target.getPos();
++                steering.walkPreciselyTo(stepGoal, 0.90f);
++                if (bot.distanceTo(target) <= 2.6 && bot.canSee(target)) {
++                    boolean struck = redero.wathebots.game.WatheActions.tryStab(bot, target)
++                            || redero.wathebots.game.WatheActions.tryShoot(bot, target);
++                    if (struck) {
++                        redero.wathebots.game.WatheActions.enforceEmptyHand(bot, true);
++                        LOGGER.info("[wathebots] {} ambush strike succeeded on {} — escaping!", name, target.getName().getString());
++                        abortRoofRoute();
++                        if (behavior instanceof KillerBehavior kb) {
++                            kb.onRoofAmbushFinished(this);
+                         }
++                        return;
+                     }
+                 }
+             }
+@@ -1313,7 +1391,13 @@ public class BotController {
+             doorCuriosityCooldown -= SIGHT_SCAN_INTERVAL;
+             return;
+         }
+-        if (role != null && role.canUseKiller()) return;
++        if (role != null && role.canUseKiller()) {
++            if (isRoofAmbushActive()) return;
++            if (behavior instanceof KillerBehavior kb
++                    && kb.activeStrategy() == KillerBehavior.KillerStrategy.STALK_ISOLATED) {
++                return;
++            }
++        }
+         if (seated || roofPhase != RoofPhase.NONE) return;
+         TrainNavGrid grid = NavGridManager.get();
+         if (grid == null || !grid.isComplete()) return;
+@@ -1471,6 +1555,176 @@ public class BotController {
+         return false;
+     }
+ 
++    // ------------------------------------------------------------------ Item 5: empty-hand hold windows & watchdog
++
++    /** Grant a short window (in ticks) during which the bot is permitted to hold an active weapon/item. */
++    public void requestHoldItem(int ticks) {
++        allowHeldItemTicks = Math.max(allowHeldItemTicks, ticks);
++    }
++
++    private void tickEmptyHandGuard() {
++        boolean isKiller = role != null && role.canUseKiller();
++        if (watchdogCooldownTicks > 0) watchdogCooldownTicks--;
++        if (allowHeldItemTicks > 0) {
++            allowHeldItemTicks--;
++            contrabandHeldNoWindowTicks = 0;
++            if (allowHeldItemTicks == 0 && consumeTicks == 0 && !bot.isUsingItem()) {
++                redero.wathebots.game.WatheActions.enforceEmptyHand(bot, isKiller);
++            }
++            return;
++        }
++        if (consumeTicks > 0 || bot.isUsingItem()) {
++            contrabandHeldNoWindowTicks = 0;
++            return;
++        }
++        var main = bot.getMainHandStack();
++        var off = bot.getOffHandStack();
++        boolean holdingBad = redero.wathebots.game.WatheActions.isContraband(main)
++                || redero.wathebots.game.WatheActions.isContraband(off)
++                || (isKiller && (!main.isEmpty() || !off.isEmpty()));
++        if (holdingBad) {
++            redero.wathebots.game.WatheActions.enforceEmptyHand(bot, isKiller);
++            // Re-check after enforce: if still holding contraband (e.g. totally full inventory), feed watchdog
++            var afterMain = bot.getMainHandStack();
++            var afterOff = bot.getOffHandStack();
++            if (redero.wathebots.game.WatheActions.isContraband(afterMain)
++                    || redero.wathebots.game.WatheActions.isContraband(afterOff)) {
++                contrabandHeldNoWindowTicks++;
++                if (BotConfig.get().debugClues && contrabandHeldNoWindowTicks > 200 && watchdogCooldownTicks == 0) {
++                    String heldName = !afterMain.isEmpty()
++                            ? afterMain.getItem().getName().getString()
++                            : afterOff.getItem().getName().getString();
++                    LOGGER.warn("[wathebots][watchdog] {} held {} for {}t without window",
++                            name, heldName, contrabandHeldNoWindowTicks);
++                    watchdogCooldownTicks = 2000;
++                }
++            } else {
++                contrabandHeldNoWindowTicks = 0;
++            }
++        } else {
++            contrabandHeldNoWindowTicks = 0;
++        }
++    }
++
++    // ------------------------------------------------------------------ Item 3.4: proactive wall-suffocation rescue
++
++    /**
++     * Per-tick wall-suffocation guard: uses cheap grid lookup + {@code isInsideWall()} / wall-damage
++     * check to teleport a wall-pinned bot cleanly to {@code grid.nearestWalkable(pos, 4)} center.
++     */
++    private void guardAgainstWallSuffocation() {
++        if (roofPhase != RoofPhase.NONE) return; // roof state machine intentionally steps on narrow ledges
++        ServerWorld world = bot.getServerWorld();
++        BlockPos feetPos = bot.getBlockPos();
++        TrainNavGrid grid = NavGridManager.get();
++
++        boolean inWallDamage = bot.hurtTime > 0 && bot.getRecentDamageSource() != null
++                && "inWall".equals(bot.getRecentDamageSource().getName());
++        boolean trapped = inWallDamage || bot.isInsideWall();
++
++        // Cheap grid check when grounded: if feet cell is non-walkable in a completed grid, verify collision
++        if (!trapped && bot.isOnGround() && grid != null && grid.isComplete()
++                && grid.contains(feetPos.getX(), feetPos.getY(), feetPos.getZ())
++                && !grid.isWalkable(feetPos.getX(), feetPos.getY(), feetPos.getZ())) {
++            if (world.isChunkLoaded(feetPos)) {
++                VoxelShape feetShape = world.getBlockState(feetPos).getCollisionShape(world, feetPos);
++                VoxelShape headShape = world.getBlockState(feetPos.up()).getCollisionShape(world, feetPos.up());
++                if (!TrainNavGrid.fitsPlayerInCell(feetShape, headShape)
++                        && !(world.getBlockState(feetPos).getBlock() instanceof dev.doctor4t.wathe.block.DoorPartBlock)) {
++                    trapped = true;
++                }
++            }
++        }
++        if (!trapped) return;
++
++        BlockPos safe = grid != null ? grid.nearestWalkable(feetPos, 4) : null;
++        Vec3d dest = safe != null
++                ? new Vec3d(safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5)
++                : findBreathableSpot(world, lastSafePos != null ? lastSafePos : bot.getPos());
++        if (dest == null) return;
++
++        if (bot.hasVehicle()) bot.stopRiding();
++        bot.teleport(world, dest.x, dest.y, dest.z, bot.getYaw(), bot.getPitch());
++        bot.velocityModified = true;
++        steering.holdStill();
++        steering.clearWaypoints();
++        navGoal = null;
++        AsyncPathfinder.cancel(bot.getUuid());
++        lastSafePos = dest;
++        LOGGER.info("[wathebots] {} rescued from wall at {}", name, feetPos.toShortString());
++    }
++
++    // ------------------------------------------------------------------ Item 6.2: outside/roof suspicion scan
++
++    private void checkOutsideSuspicion() {
++        if (role != null && role.canUseKiller()) return;
++        TrainNavGrid grid = NavGridManager.get();
++        if (grid == null || !grid.isComplete()) return;
++        ServerWorld world = bot.getServerWorld();
++        long now = world.getTime();
++        for (ServerPlayerEntity other : world.getPlayers()) {
++            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
++            if (other.squaredDistanceTo(bot) > 22.0 * 22.0) continue;
++            BlockPos otherPos = other.getBlockPos();
++            if (!grid.isSuspiciousExterior(otherPos)) continue;
++            if (!BotMemory.isInFieldOfView(bot, other.getEyePos()) || !bot.canSee(other)) continue;
++
++            UUID otherId = other.getUuid();
++            Long prev = outsideSpotCooldown.get(otherId);
++            if (prev != null && now - prev < 600L) continue;
++            outsideSpotCooldown.put(otherId, now);
++
++            boolean onRoof = grid.isOnRoof(otherPos);
++            float conf = onRoof ? 0.90f : 0.78f;
++            String otherName = other.getName().getString();
++            memory.addClue("SAW_OUTSIDE", otherName,
++                    "seen on " + (onRoof ? "roof" : "ledge") + " at " + otherPos.toShortString(), now, conf);
++            memory.reportSuspicion(otherId, "saw_outside_train", conf, now + 20L * 60L);
++            memory.adjustTrust(otherId, -0.45f);
++            memory.penalizeCredibility(otherId, 0.45f);
++            LOGGER.info("[wathebots] {} logged SAW_OUTSIDE for {} ({}, conf={})",
++                    name, otherName, onRoof ? "roof" : "ledge", String.format(java.util.Locale.ROOT, "%.2f", conf));
++
++            BotReportBus.reportSighting(
++                    this, otherId, otherName,
++                    otherName + " was up on the " + (onRoof ? "roof!" : "exterior ledge!"),
++                    conf, false);
++        }
++    }
++
++    // ------------------------------------------------------------------ Item 7.3: sighting-only shoot order tracking
++
++    /**
++     * Called when {@link redero.wathebots.speech.PersuasionEngine} returns {@code AGREE_SHOOT}.
++     * Raises suspicion to 0.95 and investigates the target's <b>last-sighted position in memory only</b>
++     * (never reads live world coordinates).
++     */
++    public boolean applyLlmShootOrder(ServerPlayerEntity target, long now) {
++        if (target == null || !target.isAlive() || target.isSpectator()) return false;
++        UUID targetId = target.getUuid();
++        memory.reportSuspicion(targetId, "persuaded_shoot", 0.95f, now + 20L * 60L);
++        memory.addClue("PERSUADED_TARGET", target.getName().getString(), "agreed to pursue", now, 0.95f);
++
++        Optional<BotMemory.Sighting> last = memory.latestSighting(targetId);
++        if (last.isPresent()) {
++            BotMemory.Sighting s = last.get();
++            boolean stale = (now - s.tick()) > 20L * 30L;
++            if (bot.hasVehicle()) bot.stopRiding();
++            seated = false;
++            llmFollowId = null;
++            llmFollowTicks = 0;
++            llmInvestigatePos = s.pos();
++            llmInvestigateTicks = 20 * 30;
++            moveTo(s.pos(), !stale);
++            LOGGER.info("[wathebots] {} pursuing {} at last-sighted pos {} (age={}s)",
++                    name, target.getName().getString(), BlockPos.ofFloored(s.pos()).toShortString(),
++                    (now - s.tick()) / 20L);
++            return true;
++        }
++        // Never sighted: patrol toward a social hub while keeping 0.95 suspicion active
++        return applyLlmGotoLandmark("bar");
++    }
++
+     public int age() {
+         return age;
+     }
+diff --git a/src/main/java/redero/wathebots/bot/BotRegistry.java b/src/main/java/redero/wathebots/bot/BotRegistry.java
+index 8ed30ff..2bcd9da 100644
+--- a/src/main/java/redero/wathebots/bot/BotRegistry.java
++++ b/src/main/java/redero/wathebots/bot/BotRegistry.java
+@@ -91,6 +91,17 @@ public class BotRegistry {
+         return byUuid.get(id);
+     }
+ 
++    /** Item 6.1 / 4.1: count living bots currently executing or holding a roof/ledge ambush. */
++    public int countActiveRoofAmbushers() {
++        int count = 0;
++        for (BotController c : bots.values()) {
++            if (c.isAlive() && (c.isAmbushingLedge() || c.isRoofAmbushActive())) {
++                count++;
++            }
++        }
++        return count;
++    }
++
+     // ---------------------------------------------------------------- spawning
+ 
+     /** where to put a newly spawned bot */
+@@ -360,6 +371,7 @@ public class BotRegistry {
+                 bots.put(name, controller);
+                 byUuid.put(fake.getUuid(), controller);
+                 LOGGER.info("[wathebots] bot '{}' is online (uuid {})", name, fake.getUuid());
++                redero.wathebots.net.SpeechPayloads.broadcastRoster(server);
+                 it.remove();
+             } else if (age > SPAWN_TIMEOUT_TICKS) {
+                 LOGGER.warn("[wathebots] spawn of '{}' timed out", name);
+diff --git a/src/main/java/redero/wathebots/bot/movement/Steering.java b/src/main/java/redero/wathebots/bot/movement/Steering.java
+index 508f6d7..bcc1e71 100644
+--- a/src/main/java/redero/wathebots/bot/movement/Steering.java
++++ b/src/main/java/redero/wathebots/bot/movement/Steering.java
+@@ -68,6 +68,8 @@ public class Steering {
+     private float yieldStrafe;
+     private int hallwayPhraseCooldown;
+     private Runnable onHallwayYield;
++    private Runnable onRequestRepath;
++    private Runnable onEquipKey;
+     private int peaceSignTicks;
+     private int headNodTicks;
+     private int headShakeTicks;
+@@ -162,6 +164,14 @@ public class Steering {
+         this.onHallwayYield = callback;
+     }
+ 
++    public void setOnRequestRepath(Runnable callback) {
++        this.onRequestRepath = callback;
++    }
++
++    public void setOnEquipKey(Runnable callback) {
++        this.onEquipKey = callback;
++    }
++
+     /** Set a smooth idle look angle (interpolated gradually each tick). */
+     public void lookAtIdle(float yaw, float pitch) {
+         this.desiredYaw = yaw;
+@@ -543,9 +553,25 @@ public class Steering {
+                     actionPack.setStrafing(slide);
+                     backoffStrafe = slide;
+                 } else {
+-                    backoffTicks = BACKOFF_DURATION_TICKS;
+-                    backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;
+-                    actionPack.setSprinting(false);
++                    // Item 3.3: nav-clamped stuck recovery — snap to nearest walkable cell center and repath
++                    var grid = redero.wathebots.nav.NavGridManager.get();
++                    BlockPos safe = grid != null ? grid.nearestWalkable(bot.getBlockPos(), 4) : null;
++                    if (safe != null) {
++                        bot.teleport(bot.getServerWorld(),
++                                safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5,
++                                bot.getYaw(), bot.getPitch());
++                        bot.velocityModified = true;
++                        clearWaypoints();
++                        stuckStrikes = 0;
++                        actionPack.setSprinting(false);
++                        redero.wathebots.WatheBots.LOGGER.info(
++                                "[wathebots] {} stuck snap+repath to {}", bot.getName().getString(), safe.toShortString());
++                        if (onRequestRepath != null) onRequestRepath.run();
++                    } else {
++                        backoffTicks = BACKOFF_DURATION_TICKS;
++                        backoffStrafe = bot.getRandom().nextBoolean() ? 0.7f : -0.7f;
++                        actionPack.setSprinting(false);
++                    }
+                 }
+             } else {
+                 stuckStrikes = 0;
+@@ -678,13 +704,21 @@ public class Steering {
+         String keyName = doorBe.getKeyName();
+         if (keyName == null || keyName.isEmpty()) return true;
+ 
+-        int keySlot = WatheActions.selectHotbarSlot(bot, stack -> {
++        int keySlot = WatheActions.equipFromInventory(bot, stack -> {
+             if (!stack.isOf(WatheItems.KEY)) return false;
+             LoreComponent lore = stack.get(DataComponentTypes.LORE);
+             return lore != null && !lore.lines().isEmpty()
+                     && lore.lines().getFirst().getString().equals(keyName);
+         });
+-        if (keySlot >= 0) return true;
+-        return WatheActions.selectHotbarSlot(bot, stack -> stack.isOf(WatheItems.LOCKPICK)) >= 0;
++        if (keySlot >= 0) {
++            if (onEquipKey != null) onEquipKey.run();
++            return true;
++        }
++        int pickSlot = WatheActions.equipFromInventory(bot, stack -> stack.isOf(WatheItems.LOCKPICK));
++        if (pickSlot >= 0) {
++            if (onEquipKey != null) onEquipKey.run();
++            return true;
++        }
++        return false;
+     }
+ }
+diff --git a/src/main/java/redero/wathebots/client/ClientLlmWorker.java b/src/main/java/redero/wathebots/client/ClientLlmWorker.java
+index c38ed0b..c9ffa94 100644
+--- a/src/main/java/redero/wathebots/client/ClientLlmWorker.java
++++ b/src/main/java/redero/wathebots/client/ClientLlmWorker.java
+@@ -14,8 +14,10 @@ import java.net.http.HttpClient;
+ import java.net.http.HttpRequest;
+ import java.net.http.HttpResponse;
+ import java.time.Duration;
++import java.util.Locale;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
++import java.util.regex.Pattern;
+ 
+ /**
+  * Off-thread distributed client LLM worker.
+@@ -24,6 +26,7 @@ import java.util.concurrent.Executors;
+ public final class ClientLlmWorker {
+     private static final Logger LOGGER = LoggerFactory.getLogger("wathebots-llm");
+     private static final Gson GSON = new Gson();
++    private static final Pattern THINK_BLOCK = Pattern.compile("(?is)<think>.*?</think>");
+     private static final HttpClient HTTP = HttpClient.newBuilder()
+             .connectTimeout(Duration.ofSeconds(2))
+             .build();
+@@ -55,16 +58,25 @@ public final class ClientLlmWorker {
+     private static String callOpenAiCompatible(ClientVoiceConfig cfg, LlmJobPayload job) throws Exception {
+         String lang = (job.language() == null || job.language().isBlank()) ? "en" : job.language();
+         boolean hasPlayerSpeech = job.heardPrompt() != null && !job.heardPrompt().isBlank();
+-
+-        String actionRules = hasPlayerSpeech
+-                ? "\nIf what they said warrants a physical action, append ONE tag at the VERY END of your reply:\n"
+-                  + "- [ACTION:GOTO_CAR=bar] or dining, cabins, outside, front, back (if they report a dead body/clue in another car or ask you to check a car)\n"
+-                  + "- [ACTION:FOLLOW] (if they ask you to follow/come with them and you trust them)\n"
+-                  + "- [ACTION:SUSPECT=PlayerName] (if they accuse or report someone suspicious)\n"
+-                  + "- [ACTION:VOUCH=PlayerName] (if they vouch for someone's innocence)\n"
+-                  + "- [ACTION:BACK_AWAY] (if they threaten you or sound dangerous)\n"
+-                  + "Omit the tag if just chatting."
+-                : "";
++        boolean isPersuasion = job.clueType() != null && job.clueType().startsWith("PERSUASION_");
++
++        String actionRules;
++        if (isPersuasion) {
++            // Item 7: server PersuasionEngine already made the deterministic verdict — LLM only voices it naturally!
++            actionRules = "\nIMPORTANT: Your decision is ALREADY decided by the game engine in 'Info:' below. "
++                    + "Phrase that exact decision and reason naturally in your own voice as ONE short spoken sentence. "
++                    + "Do NOT contradict the decision, do NOT reveal your secret role, and do NOT emit any [ACTION:...] tag.";
++        } else if (hasPlayerSpeech) {
++            actionRules = "\nIf what they said warrants a physical action, append ONE tag at the VERY END of your reply:\n"
++                    + "- [ACTION:GOTO_CAR=bar] or dining, cabins, outside, front, back (if they report a dead body/clue in another car or ask you to check a car)\n"
++                    + "- [ACTION:FOLLOW] (if they ask you to follow/come with them and you trust them)\n"
++                    + "- [ACTION:SUSPECT=PlayerName] (if they accuse or report someone suspicious)\n"
++                    + "- [ACTION:VOUCH=PlayerName] (if they vouch for someone's innocence)\n"
++                    + "- [ACTION:BACK_AWAY] (if they threaten you or sound dangerous)\n"
++                    + "Omit the tag if just chatting.";
++        } else {
++            actionRules = "";
++        }
+ 
+         String systemPrompt =
+                 "You are " + job.speakerName() + ", a real human player in a tense murder-mystery game aboard a luxury night train (The Harpy Express). "
+@@ -81,7 +93,9 @@ public final class ClientLlmWorker {
+         if (!job.recentClues().isBlank()) user.append("Your memory: ").append(job.recentClues()).append('\n');
+         if (hasPlayerSpeech) {
+             user.append(job.subject()).append(" just said to you: \"").append(job.heardPrompt()).append("\"\n");
+-            user.append("Reply directly to them (plus optional [ACTION:...] at the end):");
++            user.append(isPersuasion
++                    ? "Reply directly to them voicing your exact decision above:"
++                    : "Reply directly to them (plus optional [ACTION:...] at the end):");
+         } else {
+             user.append("What do you say out loud right now?");
+         }
+@@ -100,13 +114,20 @@ public final class ClientLlmWorker {
+         JsonObject body = new JsonObject();
+         body.addProperty("model", cfg.llmModel);
+         body.add("messages", messages);
+-        body.addProperty("max_tokens", 64);
++        body.addProperty("max_tokens", 80);
+         body.addProperty("temperature", 0.8);
+         body.addProperty("stream", false);
++        if (cfg.llmKeepAlive != null && !cfg.llmKeepAlive.isBlank()) {
++            body.addProperty("keep_alive", cfg.llmKeepAlive);
++        }
++        // Qwen3 models default to emitting <think> reasoning tokens in Ollama unless think=false is set.
++        if (cfg.llmModel != null && cfg.llmModel.toLowerCase(Locale.ROOT).contains("qwen3")) {
++            body.addProperty("think", false);
++        }
+ 
+         HttpRequest.Builder req = HttpRequest.newBuilder()
+                 .uri(URI.create(cfg.llmEndpoint))
+-                .timeout(Duration.ofMillis(3800))
++                .timeout(Duration.ofMillis(4500))
+                 .header("Content-Type", "application/json")
+                 .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)));
+         if (cfg.llmApiKey != null && !cfg.llmApiKey.isBlank()) {
+@@ -122,6 +143,7 @@ public final class ClientLlmWorker {
+         JsonArray choices = root.getAsJsonArray("choices");
+         if (choices == null || choices.isEmpty()) return "";
+         JsonObject msg = choices.get(0).getAsJsonObject().getAsJsonObject("message");
+-        return msg != null && msg.has("content") ? msg.get("content").getAsString().trim() : "";
++        String content = msg != null && msg.has("content") ? msg.get("content").getAsString() : "";
++        return THINK_BLOCK.matcher(content).replaceAll("").trim();
+     }
+ }
+diff --git a/src/main/java/redero/wathebots/client/ClientSttCapture.java b/src/main/java/redero/wathebots/client/ClientSttCapture.java
+index 75cb8ff..2f33646 100644
+--- a/src/main/java/redero/wathebots/client/ClientSttCapture.java
++++ b/src/main/java/redero/wathebots/client/ClientSttCapture.java
+@@ -3,6 +3,10 @@ package redero.wathebots.client;
+ import com.google.gson.Gson;
+ import com.google.gson.JsonObject;
+ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
++import net.minecraft.client.MinecraftClient;
++import net.minecraft.text.MutableText;
++import net.minecraft.text.Text;
++import net.minecraft.util.Formatting;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ import redero.wathebots.net.SpeechPayloads.PlayerSpeechPayload;
+@@ -10,6 +14,8 @@ import redero.wathebots.net.SpeechPayloads.PlayerSpeechPayload;
+ import javax.sound.sampled.AudioFormat;
+ import javax.sound.sampled.AudioSystem;
+ import javax.sound.sampled.DataLine;
++import javax.sound.sampled.Line;
++import javax.sound.sampled.Mixer;
+ import javax.sound.sampled.TargetDataLine;
+ import java.io.ByteArrayOutputStream;
+ import java.net.URI;
+@@ -20,21 +26,34 @@ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+ import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
++import java.util.Locale;
++import java.util.Set;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ 
+ /**
+- * Local Push-to-Talk STT capture + HTTP transcription (whisper.cpp {@code /inference}
+- * or OpenAI-compatible {@code /v1/audio/transcriptions}). Sends only the compact
+- * text transcript ({@link PlayerSpeechPayload}) to the server.
++ * Push-to-Talk microphone capture → local Whisper STT HTTP server ({@code whisper.cpp}
++ * {@code whisper-server} on {@code :8178/inference} or OpenAI-compatible {@code /v1/audio/transcriptions})
++ * → sends {@link PlayerSpeechPayload} to the server so nearby bots hear and reply!
++ *
++ * <p>P5B2 upgrades:
++ * <ul>
++ *   <li>Live actionbar mic level meter ({@code ● Listening [▮▮▮▯▯]}) while PTT is held.</li>
++ *   <li>Explicit error states (no mic, clip too short, Whisper offline, nothing heard).</li>
++ *   <li>Optional {@code sttMicDevice} substring selection across system mixers.</li>
++ *   <li>Fixes quiet-mic auto-whisper bug: RMS heuristic gated behind {@code sttAutoWhisperByRms} (default false).</li>
++ *   <li>Local {@code [STT]} chat echo + feeds {@link PhraseHudRenderer} above the hotbar.</li>
++ * </ul>
+  */
+ public final class ClientSttCapture {
+     private static final Logger LOGGER = LoggerFactory.getLogger("wathebots-stt");
+     private static final Gson GSON = new Gson();
+-    private static final int SAMPLE_RATE = 16_000;
+-    private static final int MIN_BYTES = SAMPLE_RATE * 2 / 3; // ~0.33s
+-    private static final int MAX_BYTES = SAMPLE_RATE * 2 * 8; // 8s max
++    private static final int SAMPLE_RATE = 16000;
++    private static final int MAX_SECONDS = 8;
++    private static final int MAX_BYTES = SAMPLE_RATE * 2 * MAX_SECONDS;
++    private static final int MIN_BYTES = SAMPLE_RATE * 2 / 3; // ~0.33s minimum
++
+     private static final HttpClient HTTP = HttpClient.newBuilder()
+             .connectTimeout(Duration.ofSeconds(2))
+             .build();
+@@ -48,11 +67,24 @@ public final class ClientSttCapture {
+     private static volatile String rosterNames = "";
+     /** Shift was held at some point during the current capture → whisper candidate. */
+     private static final AtomicBoolean WHISPER_HINT = new AtomicBoolean(false);
++    /** Rolling chunk RMS updated while recording for the live actionbar meter. */
++    private static volatile float liveRms = 0f;
++    /** Tracks whether the actionbar currently holds our Listening indicator so we clear it cleanly. */
++    private static volatile boolean showingListeningBar = false;
++
+     /** Fixed WATHE vocabulary appended to every prompt (names come from the roster push). */
+     private static final String WATHE_TERMS =
+             "crowbar, vigilante, knife, poison, scorpion, body bag, dining car, bar car, "
+                     + "cabins, gangway, roof, lounge, killer, innocent, revolver";
+ 
++    /** Common Whisper silence hallucinations filtered out before sending to bots. */
++    private static final Set<String> HALLUCINATIONS = Set.of(
++            "you", "you.", "thank you", "thank you.", "thanks for watching", "thanks for watching.",
++            "thanks for watching!", "thank you for watching", "thank you for watching.",
++            "bye", "bye.", "goodbye", "goodbye.", "okay", "ok", "hmm", "uh", "um",
++            "music", "applause", "laughter", "silence", "bell"
++    );
++
+     private ClientSttCapture() {}
+ 
+     /** Called from the SpeechRosterPayload receiver on join / round start. */
+@@ -65,37 +97,79 @@ public final class ClientSttCapture {
+         if (shiftDown) WHISPER_HINT.set(true);
+     }
+ 
++    /** Per-client-tick HUD update: animates the live mic meter while PTT is held. */
++    public static void tickHud(MinecraftClient client) {
++        if (client == null || client.player == null) return;
++        ClientVoiceConfig cfg = ClientVoiceConfig.get();
++        if (RECORDING.get() && cfg.showSttFeedback) {
++            float rms = liveRms;
++            // Scale so normal speaking RMS (~0.02–0.12) fills 3–4 of 5 bars cleanly.
++            int filled = Math.min(5, Math.max(0, (int) Math.round((rms / 0.10f) * 5.0f)));
++            if (rms > 0.004f && filled == 0) filled = 1;
++            StringBuilder bars = new StringBuilder(5);
++            for (int i = 0; i < 5; i++) {
++                bars.append(i < filled ? '\u25AE' : '\u25AF');
++            }
++            boolean whisper = WHISPER_HINT.get();
++            MutableText hud = Text.literal("\u25CF ").formatted(Formatting.RED)
++                    .append(Text.literal(whisper ? "Whispering [" : "Listening [").formatted(Formatting.WHITE))
++                    .append(Text.literal(bars.toString()).formatted(filled >= 4 ? Formatting.YELLOW : Formatting.GREEN))
++                    .append(Text.literal("]").formatted(Formatting.WHITE));
++            client.player.sendMessage(hud, true);
++            showingListeningBar = true;
++        } else if (showingListeningBar) {
++            showingListeningBar = false;
++            client.player.sendMessage(Text.empty(), true);
++        }
++    }
++
+     /** Start capturing microphone PCM until {@link #stopAndTranscribe()} is called. */
+     public static void startRecording() {
+-        if (!ClientVoiceConfig.get().enableStt) return;
++        ClientVoiceConfig cfg = ClientVoiceConfig.get();
++        if (!cfg.enableStt) return;
+         if (!RECORDING.compareAndSet(false, true)) return;
+         WHISPER_HINT.set(false);
++        liveRms = 0f;
+ 
+         EXEC.submit(() -> {
+             AudioFormat fmt = new AudioFormat(SAMPLE_RATE, 16, 1, true, false);
+-            DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
+-            if (!AudioSystem.isLineSupported(info)) {
+-                LOGGER.debug("[wathebots-stt] no compatible microphone line found");
++            TargetDataLine opened = openMicLine(fmt, cfg.sttMicDevice);
++            if (opened == null) {
+                 RECORDING.set(false);
++                liveRms = 0f;
++                showStatusActionbar(Text.literal("\uD83C\uDFA4 No microphone found").formatted(Formatting.RED));
+                 return;
+             }
+             ByteArrayOutputStream pcm = new ByteArrayOutputStream();
+-            try (TargetDataLine line = (TargetDataLine) AudioSystem.getLine(info)) {
++            try (TargetDataLine line = opened) {
+                 line.open(fmt);
+                 line.start();
+                 byte[] buf = new byte[2048];
+                 while (RECORDING.get() && pcm.size() < MAX_BYTES) {
+                     int n = line.read(buf, 0, buf.length);
+-                    if (n > 0) pcm.write(buf, 0, n);
++                    if (n > 0) {
++                        pcm.write(buf, 0, n);
++                        liveRms = meanRms(buf, n);
++                    }
+                 }
+                 line.stop();
+             } catch (Exception e) {
+-                LOGGER.debug("[wathebots-stt] mic capture failed: {}", e.getMessage());
++                LOGGER.warn("[wathebots-stt] mic capture failed: {}", e.getMessage());
+                 RECORDING.set(false);
++                liveRms = 0f;
++                showStatusActionbar(Text.literal("\uD83C\uDFA4 No microphone found").formatted(Formatting.RED));
+                 return;
++            } finally {
++                RECORDING.set(false);
++                liveRms = 0f;
+             }
++
+             byte[] audio = pcm.toByteArray();
+-            if (audio.length < MIN_BYTES) return;
++            if (audio.length < MIN_BYTES) {
++                showStatusActionbar(Text.literal("Clip too short").formatted(Formatting.YELLOW));
++                return;
++            }
++            showStatusActionbar(Text.literal("\u2026 Transcribing\u2026").formatted(Formatting.YELLOW));
+             transcribeAndSend(ClientVoiceConfig.get(), wrapWav(audio, SAMPLE_RATE), audio);
+         });
+     }
+@@ -104,13 +178,58 @@ public final class ClientSttCapture {
+         RECORDING.set(false);
+     }
+ 
+-    /** Mean squared amplitude of 16-bit LE PCM, normalized to [0, 1] (whisper heuristic). */
++    /**
++     * Open a {@link TargetDataLine} matching {@code cfg.sttMicDevice} (case-insensitive substring
++     * on mixer name/description), falling back to the default system line with a warning if absent.
++     */
++    private static TargetDataLine openMicLine(AudioFormat fmt, String preferredDevice) {
++        DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
++        String needle = preferredDevice == null ? "" : preferredDevice.trim().toLowerCase(Locale.ROOT);
++        if (!needle.isEmpty()) {
++            for (Mixer.Info mixerInfo : AudioSystem.getMixerInfo()) {
++                String label = (mixerInfo.getName() + " " + mixerInfo.getDescription()).toLowerCase(Locale.ROOT);
++                if (!label.contains(needle)) continue;
++                try {
++                    Mixer mixer = AudioSystem.getMixer(mixerInfo);
++                    if (mixer.isLineSupported(info)) {
++                        Line line = mixer.getLine(info);
++                        if (line instanceof TargetDataLine tdl) {
++                            LOGGER.info("[wathebots-stt] opened mic mixer '{}'", mixerInfo.getName());
++                            return tdl;
++                        }
++                    }
++                } catch (Exception e) {
++                    LOGGER.debug("[wathebots-stt] skipped mixer '{}': {}", mixerInfo.getName(), e.getMessage());
++                }
++            }
++            LOGGER.warn("[wathebots-stt] sttMicDevice '{}' matched no compatible mixer; falling back to default", preferredDevice);
++        }
++        try {
++            if (!AudioSystem.isLineSupported(info)) {
++                LOGGER.warn("[wathebots-stt] no compatible default microphone line found");
++                return null;
++            }
++            TargetDataLine tdl = (TargetDataLine) AudioSystem.getLine(info);
++            LOGGER.info("[wathebots-stt] opened default system microphone line");
++            return tdl;
++        } catch (Exception e) {
++            LOGGER.warn("[wathebots-stt] failed opening default microphone line: {}", e.getMessage());
++            return null;
++        }
++    }
++
++    /** Mean squared amplitude of 16-bit LE PCM, normalized to [0, 1]. */
+     private static float meanRms(byte[] pcm16le) {
+-        if (pcm16le.length < 2) return 0f;
+-        ByteBuffer bb = ByteBuffer.wrap(pcm16le).order(ByteOrder.LITTLE_ENDIAN);
++        return meanRms(pcm16le, pcm16le.length);
++    }
++
++    private static float meanRms(byte[] pcm16le, int len) {
++        int clamped = Math.min(len, pcm16le.length);
++        if (clamped < 2) return 0f;
++        ByteBuffer bb = ByteBuffer.wrap(pcm16le, 0, clamped).order(ByteOrder.LITTLE_ENDIAN);
+         double sum = 0;
+         int n = 0;
+-        while (bb.remaining() >= 2 && n < pcm16le.length / 2) {
++        while (bb.remaining() >= 2) {
+             double v = bb.getShort() / 32768.0;
+             sum += v * v;
+             n++;
+@@ -128,6 +247,30 @@ public final class ClientSttCapture {
+         return sb.toString();
+     }
+ 
++    private static boolean isHallucination(String text) {
++        if (text == null) return true;
++        String trimmed = text.trim();
++        if (trimmed.isEmpty()) return true;
++        if ((trimmed.startsWith("[") && trimmed.endsWith("]"))
++                || (trimmed.startsWith("(") && trimmed.endsWith(")"))) {
++            return true;
++        }
++        String lower = trimmed.toLowerCase(Locale.ROOT);
++        if (HALLUCINATIONS.contains(lower)) return true;
++        return lower.startsWith("subtitles by")
++                || lower.startsWith("transcribed by")
++                || lower.contains("amara.org")
++                || lower.contains("subscribe to");
++    }
++
++    private static String endpointPortLabel(String endpoint) {
++        try {
++            URI uri = URI.create(endpoint);
++            if (uri.getPort() > 0) return ":" + uri.getPort();
++        } catch (Exception ignored) {}
++        return ":8178";
++    }
++
+     private static void transcribeAndSend(ClientVoiceConfig cfg, byte[] wavBytes, byte[] rawPcm) {
+         try {
+             String boundary = "----WatheBotsBoundary" + System.nanoTime();
+@@ -158,21 +301,74 @@ public final class ClientSttCapture {
+ 
+             HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+-                LOGGER.debug("[wathebots-stt] HTTP {}", resp.statusCode());
++                LOGGER.warn("[wathebots-stt] HTTP {} from {}", resp.statusCode(), cfg.sttEndpoint);
++                showStatusActionbar(Text.literal("Whisper offline (" + endpointPortLabel(cfg.sttEndpoint) + "?)")
++                        .formatted(Formatting.RED));
+                 return;
+             }
+             JsonObject root = GSON.fromJson(resp.body(), JsonObject.class);
+             String text = root != null && root.has("text") ? root.get("text").getAsString().trim() : "";
+-            if (!text.isEmpty() && ClientPlayNetworking.canSend(PlayerSpeechPayload.ID)) {
+-                // isWhisper (P5b): Shift held during PTT, or a genuinely soft voice (RMS heuristic).
+-                boolean whisper = WHISPER_HINT.get() || meanRms(rawPcm) < 0.035f;
++            if (isHallucination(text)) {
++                showStatusActionbar(Text.literal("Nothing heard").formatted(Formatting.GRAY));
++                return;
++            }
++            // isWhisper (P5B2): Shift held during PTT, or RMS heuristic ONLY when explicitly opted in.
++            boolean whisper = WHISPER_HINT.get()
++                    || (cfg.sttAutoWhisperByRms && meanRms(rawPcm) < 0.035f);
++
++            showRecognizedFeedback(cfg, text, whisper);
++
++            if (ClientPlayNetworking.canSend(PlayerSpeechPayload.ID)) {
+                 ClientPlayNetworking.send(new PlayerSpeechPayload(text, whisper));
+             }
+         } catch (Exception e) {
+-            LOGGER.debug("[wathebots-stt] transcription failed: {}", e.getMessage());
++            LOGGER.warn("[wathebots-stt] transcription failed: {}", e.getMessage());
++            showStatusActionbar(Text.literal("Whisper offline (" + endpointPortLabel(cfg.sttEndpoint) + "?)")
++                    .formatted(Formatting.RED));
+         }
+     }
+ 
++    private static void showStatusActionbar(Text message) {
++        if (!ClientVoiceConfig.get().showSttFeedback) return;
++        MinecraftClient client = MinecraftClient.getInstance();
++        if (client == null) return;
++        client.execute(() -> {
++            if (client.player != null) {
++                showingListeningBar = false;
++                client.player.sendMessage(message, true);
++            }
++        });
++    }
++
++    private static void showRecognizedFeedback(ClientVoiceConfig cfg, String text, boolean whisper) {
++        MinecraftClient client = MinecraftClient.getInstance();
++        if (client == null) return;
++        client.execute(() -> {
++            showingListeningBar = false;
++            if (cfg.showPhraseHud) {
++                PhraseHudRenderer.pushPlayerTranscript(text, whisper);
++            }
++            if (cfg.showSttFeedback) {
++                if (client.player != null) {
++                    // Clear the "... Transcribing..." actionbar once the transcript lands
++                    if (cfg.showPhraseHud) {
++                        client.player.sendMessage(Text.empty(), true);
++                    } else {
++                        String prefix = whisper ? "Whispered: \"" : "Heard: \"";
++                        client.player.sendMessage(
++                                Text.literal(prefix + text + "\"").formatted(Formatting.AQUA), true);
++                    }
++                }
++                if (cfg.sttChatEcho && client.inGameHud != null) {
++                    MutableText chat = Text.literal(whisper ? "[STT/whisper] " : "[STT] ")
++                            .formatted(Formatting.DARK_GRAY)
++                            .append(Text.literal(text).formatted(Formatting.WHITE));
++                    client.inGameHud.getChatHud().addMessage(chat);
++                }
++            }
++        });
++    }
++
+     private static byte[] wrapWav(byte[] pcm16le, int sampleRate) {
+         ByteBuffer hdr = ByteBuffer.allocate(44 + pcm16le.length).order(ByteOrder.LITTLE_ENDIAN);
+         hdr.put("RIFF".getBytes(StandardCharsets.US_ASCII));
+diff --git a/src/main/java/redero/wathebots/client/ClientVoiceConfig.java b/src/main/java/redero/wathebots/client/ClientVoiceConfig.java
+index e08456f..bb3ffbe 100644
+--- a/src/main/java/redero/wathebots/client/ClientVoiceConfig.java
++++ b/src/main/java/redero/wathebots/client/ClientVoiceConfig.java
+@@ -23,8 +23,10 @@ public class ClientVoiceConfig {
+     // --- Distributed LLM Worker (enabled by default; auto-checked for reachability!) ---
+     public boolean enableLlmWorker = true;
+     public String llmEndpoint = "http://localhost:11434/v1/chat/completions";
+-    public String llmModel = "gemma3:4b";
++    public String llmModel = "qwen3:8b";
+     public String llmApiKey = "";
++    /** Ollama keep_alive sent in every worker request to avoid mid-round cold unloads. */
++    public String llmKeepAlive = "15m";
+ 
+     // --- Local 3D TTS (optional, per-client) ---
+     public boolean enableTts = true;
+@@ -49,9 +51,24 @@ public class ClientVoiceConfig {
+     public boolean sttUseVoiceChat = true;
+     /** Held with PTT to mark the capture as a whisper ({@code isWhisper=true}); "shift" or "none". */
+     public String sttWhisperModifier = "shift";
++    /** Show live PTT mic meter, explicit error states, and recognized transcript feedback. */
++    public boolean showSttFeedback = true;
++    /** Echo recognized STT transcript to local chat as {@code [STT] <text>} (when showSttFeedback is true). */
++    public boolean sttChatEcho = true;
++    /** Auto-mark quiet mics (< 0.035 RMS) as whisper; OFF by default (Shift+PTT only). */
++    public boolean sttAutoWhisperByRms = false;
++    /** Optional case-insensitive substring match against AudioSystem mixer names; "" = system default. */
++    public String sttMicDevice = "";
+ 
+     // --- UI ---
++    /** Show bot utterances in the chat HUD. */
+     public boolean showSubtitles = true;
++    /** Phrase-by-phrase speech HUD rendered just above the hotbar (TimeRenderer band). */
++    public boolean showPhraseHud = true;
++    /** Include nearby bot utterances in the phrase HUD (default false = player's own STT transcript only). */
++    public boolean phraseHudShowBots = false;
++    /** Max stacked lines in the phrase HUD (default 3; set to 1 for single-line replacement). */
++    public int phraseHudMaxLines = 3;
+ 
+     public static ClientVoiceConfig get() {
+         if (instance == null) load();
+@@ -72,6 +89,9 @@ public class ClientVoiceConfig {
+         } else {
+             cfg = new ClientVoiceConfig();
+         }
++        if (cfg.phraseHudMaxLines < 1) cfg.phraseHudMaxLines = 1;
++        if (cfg.llmKeepAlive == null) cfg.llmKeepAlive = "15m";
++        if (cfg.sttMicDevice == null) cfg.sttMicDevice = "";
+         instance = cfg;
+         save();
+     }
+diff --git a/src/main/java/redero/wathebots/client/PhraseHudRenderer.java b/src/main/java/redero/wathebots/client/PhraseHudRenderer.java
+new file mode 100644
+index 0000000..2dd0008
+--- /dev/null
++++ b/src/main/java/redero/wathebots/client/PhraseHudRenderer.java
+@@ -0,0 +1,251 @@
++package redero.wathebots.client;
++
++import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
++import net.minecraft.client.MinecraftClient;
++import net.minecraft.client.font.TextRenderer;
++import net.minecraft.client.gui.DrawContext;
++import net.minecraft.client.render.RenderTickCounter;
++import net.minecraft.text.MutableText;
++import net.minecraft.text.Text;
++import net.minecraft.util.Formatting;
++import net.minecraft.util.math.MathHelper;
++
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Deque;
++import java.util.Iterator;
++import java.util.List;
++
++/**
++ * Phrase-by-phrase speech HUD rendered centered just above the hotbar
++ * (same clean status band as WATHE's {@code TimeRenderer}).
++ *
++ * <ul>
++ *   <li>Defaults to showing the player's own STT transcripts ({@code phraseHudShowBots = false});
++ *       bot speech can be enabled in {@code config/wathebots-client.json}.</li>
++ *   <li>Splits incoming utterances into short phrases (sentence punctuation / ~48-char wraps)
++ *       and drops them staggered by {@value #PHRASE_STAGGER_MS} ms.</li>
++ *   <li>Stacks up to {@code phraseHudMaxLines} lines (default 3, configurable to 1 for single-line),
++ *       oldest on top, with a smooth fade-out over the last second of each 4 s lifetime.</li>
++ * </ul>
++ */
++public final class PhraseHudRenderer {
++    private static final long PHRASE_STAGGER_MS = 800L;
++    private static final long LINE_LIFETIME_MS = 4000L;
++    private static final long FADE_DURATION_MS = 900L;
++    private static final int MAX_CHUNK_CHARS = 48;
++    private static final int LINE_HEIGHT = 12;
++
++    private record QueuedPhrase(String speaker, String phrase, Formatting speakerColor, long releaseAtMs) {}
++    private record ActiveLine(String speaker, String phrase, Formatting speakerColor, long shownAtMs) {}
++
++    private static final Object LOCK = new Object();
++    private static final Deque<QueuedPhrase> PENDING = new ArrayDeque<>();
++    private static final List<ActiveLine> ACTIVE = new ArrayList<>();
++    private static long nextAvailableDropMs = 0L;
++
++    private PhraseHudRenderer() {}
++
++    public static void init() {
++        HudRenderCallback.EVENT.register(PhraseHudRenderer::render);
++    }
++
++    /** Push the local player's recognized STT transcript into the phrase HUD. */
++    public static void pushPlayerTranscript(String text, boolean isWhisper) {
++        if (!ClientVoiceConfig.get().showPhraseHud) return;
++        if (text == null || text.isBlank()) return;
++        String label = isWhisper ? "You (whisper)" : "You";
++        Formatting color = isWhisper ? Formatting.AQUA : Formatting.GREEN;
++        enqueuePhrases(label, text, color);
++    }
++
++    /** Push a nearby bot utterance into the phrase HUD when {@code phraseHudShowBots} is enabled. */
++    public static void pushBotUtterance(String speaker, String text, String tone) {
++        ClientVoiceConfig cfg = ClientVoiceConfig.get();
++        if (!cfg.showPhraseHud || !cfg.phraseHudShowBots) return;
++        if (text == null || text.isBlank()) return;
++        enqueuePhrases(speaker == null ? "Passenger" : speaker, text, colorForTone(tone));
++    }
++
++    /**
++     * Deterministic client-side test harness for {@code /wathebots hudtest}
++     * (bypasses {@code phraseHudShowBots} so autoshot can verify mixed tones & stacking).
++     */
++    public static void runHudTest() {
++        synchronized (LOCK) {
++            PENDING.clear();
++            ACTIVE.clear();
++            nextAvailableDropMs = 0L;
++        }
++        enqueuePhrases("You", "Boris, did you see Clara near the bar car? She looked nervous.", Formatting.GREEN);
++        enqueuePhrases("Boris", "Wait a second! I saw her slipping out the side door.", colorForTone("alert"));
++        enqueuePhrases("Clara", "That's ridiculous! I was pouring a drink the whole time.", colorForTone("accusation"));
++    }
++
++    public static void clear() {
++        synchronized (LOCK) {
++            PENDING.clear();
++            ACTIVE.clear();
++            nextAvailableDropMs = 0L;
++        }
++    }
++
++    /** Shared tone→color mapping matching {@link WatheBotsClient}. */
++    public static Formatting colorForTone(String tone) {
++        return switch (tone == null ? "" : tone) {
++            case "scream" -> Formatting.RED;
++            case "accusation", "gaslight" -> Formatting.GOLD;
++            case "alert" -> Formatting.YELLOW;
++            case "curious" -> Formatting.AQUA;
++            default -> Formatting.GRAY;
++        };
++    }
++
++    private static void enqueuePhrases(String speaker, String text, Formatting speakerColor) {
++        List<String> chunks = splitPhrases(text);
++        if (chunks.isEmpty()) return;
++        long now = System.currentTimeMillis();
++        synchronized (LOCK) {
++            long base = Math.max(now, nextAvailableDropMs);
++            for (int i = 0; i < chunks.size(); i++) {
++                long dropAt = base + (long) i * PHRASE_STAGGER_MS;
++                PENDING.addLast(new QueuedPhrase(speaker, chunks.get(i), speakerColor, dropAt));
++            }
++            nextAvailableDropMs = base + (long) chunks.size() * PHRASE_STAGGER_MS;
++        }
++    }
++
++    /** Advance pending staggered phrases into the visible stack and expire faded lines. */
++    public static void tick(MinecraftClient client) {
++        if (client == null || client.world == null) {
++            clear();
++            return;
++        }
++        long now = System.currentTimeMillis();
++        int maxLines = Math.max(1, ClientVoiceConfig.get().phraseHudMaxLines);
++        synchronized (LOCK) {
++            while (!PENDING.isEmpty() && PENDING.peekFirst().releaseAtMs <= now) {
++                QueuedPhrase q = PENDING.pollFirst();
++                ACTIVE.add(new ActiveLine(q.speaker, q.phrase, q.speakerColor, now));
++                while (ACTIVE.size() > maxLines) {
++                    ACTIVE.remove(0);
++                }
++            }
++            Iterator<ActiveLine> it = ACTIVE.iterator();
++            while (it.hasNext()) {
++                if (now - it.next().shownAtMs >= LINE_LIFETIME_MS) {
++                    it.remove();
++                }
++            }
++            if (PENDING.isEmpty() && nextAvailableDropMs < now) {
++                nextAvailableDropMs = now;
++            }
++        }
++    }
++
++    private static void render(DrawContext context, RenderTickCounter tickCounter) {
++        MinecraftClient client = MinecraftClient.getInstance();
++        if (client == null || client.player == null || client.options.hudHidden) return;
++        if (!ClientVoiceConfig.get().showPhraseHud) return;
++
++        List<ActiveLine> snapshot;
++        synchronized (LOCK) {
++            if (ACTIVE.isEmpty()) return;
++            snapshot = new ArrayList<>(ACTIVE);
++        }
++
++        TextRenderer tr = client.textRenderer;
++        int screenW = context.getScaledWindowWidth();
++        int screenH = context.getScaledWindowHeight();
++        // Just above the hotbar (hotbar top = screenH - 22; status/clock band sits around screenH - 56..68).
++        int bottomY = screenH - 58;
++        long now = System.currentTimeMillis();
++
++        int count = snapshot.size();
++        for (int i = 0; i < count; i++) {
++            ActiveLine line = snapshot.get(i);
++            long age = now - line.shownAtMs;
++            if (age >= LINE_LIFETIME_MS) continue;
++
++            float alphaFrac = 1.0f;
++            long remaining = LINE_LIFETIME_MS - age;
++            if (remaining < FADE_DURATION_MS) {
++                alphaFrac = Math.max(0.0f, remaining / (float) FADE_DURATION_MS);
++            } else if (age < 140L) {
++                alphaFrac = Math.min(1.0f, age / 140.0f);
++            }
++            int alpha = MathHelper.clamp((int) (alphaFrac * 255.0f), 4, 255);
++            if (alpha <= 4) continue;
++
++            MutableText formatted = Text.literal("[")
++                    .formatted(Formatting.DARK_GRAY)
++                    .append(Text.literal(line.speaker).formatted(line.speakerColor))
++                    .append(Text.literal("] ").formatted(Formatting.DARK_GRAY))
++                    .append(Text.literal(line.phrase).formatted(Formatting.WHITE));
++
++            int width = tr.getWidth(formatted);
++            int x = (screenW - width) / 2;
++            // Oldest on top (i = 0), newest closest to the hotbar (i = count - 1)
++            int y = bottomY - (count - 1 - i) * LINE_HEIGHT;
++
++            int bgAlpha = MathHelper.clamp((int) (alphaFrac * 115.0f), 0, 115);
++            if (bgAlpha > 0) {
++                context.fill(x - 4, y - 2, x + width + 4, y + 9, (bgAlpha << 24));
++            }
++            int color = (alpha << 24) | 0xFFFFFF;
++            context.drawTextWithShadow(tr, formatted, x, y, color);
++        }
++    }
++
++    /** Split text on sentence punctuation (.!?…) and word-wrap chunks exceeding {@value #MAX_CHUNK_CHARS} chars. */
++    static List<String> splitPhrases(String raw) {
++        List<String> out = new ArrayList<>();
++        if (raw == null) return out;
++        String cleaned = raw.replace('\n', ' ').replace('\r', ' ').replaceAll("\\s+", " ").trim();
++        if (cleaned.isEmpty()) return out;
++
++        List<String> sentences = new ArrayList<>();
++        StringBuilder cur = new StringBuilder();
++        for (int i = 0; i < cleaned.length(); i++) {
++            char c = cleaned.charAt(i);
++            cur.append(c);
++            boolean boundary = (c == '.' || c == '!' || c == '?' || c == '…');
++            if (boundary) {
++                // Consume trailing punctuation (e.g. "..." or "?!")
++                while (i + 1 < cleaned.length()) {
++                    char next = cleaned.charAt(i + 1);
++                    if (next == '.' || next == '!' || next == '?' || next == '…') {
++                        cur.append(next);
++                        i++;
++                    } else {
++                        break;
++                    }
++                }
++                String s = cur.toString().trim();
++                if (!s.isEmpty()) sentences.add(s);
++                cur.setLength(0);
++            }
++        }
++        String tail = cur.toString().trim();
++        if (!tail.isEmpty()) sentences.add(tail);
++
++        for (String sentence : sentences) {
++            if (sentence.length() <= MAX_CHUNK_CHARS) {
++                out.add(sentence);
++                continue;
++            }
++            String[] words = sentence.split(" ");
++            StringBuilder chunk = new StringBuilder();
++            for (String w : words) {
++                if (chunk.length() > 0 && chunk.length() + 1 + w.length() > MAX_CHUNK_CHARS) {
++                    out.add(chunk.toString());
++                    chunk.setLength(0);
++                }
++                if (chunk.length() > 0) chunk.append(' ');
++                chunk.append(w);
++            }
++            if (chunk.length() > 0) out.add(chunk.toString());
++        }
++        return out;
++    }
++}
+diff --git a/src/main/java/redero/wathebots/client/WatheBotsClient.java b/src/main/java/redero/wathebots/client/WatheBotsClient.java
+index 209c494..1e246cf 100644
+--- a/src/main/java/redero/wathebots/client/WatheBotsClient.java
++++ b/src/main/java/redero/wathebots/client/WatheBotsClient.java
+@@ -1,6 +1,8 @@
+ package redero.wathebots.client;
+ 
+ import net.fabricmc.api.ClientModInitializer;
++import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
++import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+ import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+@@ -22,14 +24,15 @@ import java.net.URI;
+ import java.util.concurrent.CompletableFuture;
+ 
+ /**
+- * Optional client-side entrypoint for Wathe Bots (P4b full voice loop):
++ * Optional client-side entrypoint for Wathe Bots (P4b–P5B2 full voice loop):
+  * <ul>
+  *   <li>Hot-reloads {@code wathebots-client.json} on world join and auto-probes local Ollama
+  *       every 10s so starting voice services mid-game works automatically with zero restart!</li>
+  *   <li>Runs {@link ClientLlmWorker} off-thread when assigned an {@link SpeechPayloads.LlmJobPayload}.</li>
+  *   <li>Plays finalized {@link SpeechPayloads.BotUtterancePayload} via 3D {@link SpatialAudioEngine}
+- *       (Sound Physics Remastered compatible) and optional local subtitles.</li>
+- *   <li>Captures Push-to-Talk microphone input via {@link ClientSttCapture} (defaults to {@code V} key).</li>
++ *       (Sound Physics Remastered compatible), optional chat subtitles, and {@link PhraseHudRenderer}.</li>
++ *   <li>Captures Push-to-Talk microphone input via {@link ClientSttCapture} (defaults to {@code V} key)
++ *       with live actionbar meter and phrase-by-phrase HUD above the hotbar.</li>
+  * </ul>
+  */
+ public class WatheBotsClient implements ClientModInitializer {
+@@ -44,8 +47,18 @@ public class WatheBotsClient implements ClientModInitializer {
+     public void onInitializeClient() {
+         ClientVoiceConfig.load();
+         ClientVoiceConfig cfg = ClientVoiceConfig.get();
+-        LOGGER.info("[wathebots-client] init (llm={} tts={} stt={})",
+-                cfg.enableLlmWorker, cfg.enableTts, cfg.enableStt);
++        LOGGER.info("[wathebots-client] init (llm={} model={} tts={} stt={} phraseHud={})",
++                cfg.enableLlmWorker, cfg.llmModel, cfg.enableTts, cfg.enableStt, cfg.showPhraseHud);
++
++        // Item 8: phrase-by-phrase speech HUD above the hotbar.
++        // Client alias /wbhudtest avoids shadowing server-side /wathebots subcommands;
++        // server-side /wathebots hudtest also triggers this via HudTestPayload S2C!
++        PhraseHudRenderer.init();
++        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
++                dispatcher.register(ClientCommandManager.literal("wbhudtest").executes(ctx -> {
++                    PhraseHudRenderer.runHudTest();
++                    return 1;
++                })));
+ 
+         pttKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                 "key.wathebots.stt_ptt",
+@@ -56,6 +69,7 @@ public class WatheBotsClient implements ClientModInitializer {
+         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+             // Re-read wathebots-client.json on every join so edits work without restarting Minecraft!
+             ClientVoiceConfig.load();
++            PhraseHudRenderer.clear();
+             lastAdvertisedLlm = null;
+             lastAdvertisedTts = null;
+             probeTicker = 0;
+@@ -63,6 +77,7 @@ public class WatheBotsClient implements ClientModInitializer {
+         });
+ 
+         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
++            PhraseHudRenderer.clear();
+             lastAdvertisedLlm = null;
+             lastAdvertisedTts = null;
+         });
+@@ -72,19 +87,16 @@ public class WatheBotsClient implements ClientModInitializer {
+             ClientLlmWorker.submit(job);
+         });
+ 
+-        // 2. Server broadcasts finalized LLM utterance to nearby clients for 3D TTS + optional subtitles
++        // 2. Server broadcasts finalized LLM utterance to nearby clients for 3D TTS + optional subtitles/HUD
+         ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.BotUtterancePayload.ID, (utterance, ctx) -> {
+             ClientTtsPlayer.speak(ctx.client(), utterance);
+-            if (!ClientVoiceConfig.get().showSubtitles) return;
+             ctx.client().execute(() -> {
+-                if (ctx.client().inGameHud == null) return;
+-                Formatting toneColor = switch (utterance.tone() == null ? "" : utterance.tone()) {
+-                    case "scream" -> Formatting.RED;
+-                    case "accusation", "gaslight" -> Formatting.GOLD;
+-                    case "alert" -> Formatting.YELLOW;
+-                    case "curious" -> Formatting.AQUA;
+-                    default -> Formatting.GRAY;
+-                };
++                ClientVoiceConfig c = ClientVoiceConfig.get();
++                if (c.showPhraseHud && c.phraseHudShowBots) {
++                    PhraseHudRenderer.pushBotUtterance(utterance.speakerName(), utterance.text(), utterance.tone());
++                }
++                if (!c.showSubtitles || ctx.client().inGameHud == null) return;
++                Formatting toneColor = PhraseHudRenderer.colorForTone(utterance.tone());
+                 MutableText text = Text.literal("[")
+                         .formatted(Formatting.DARK_GRAY)
+                         .append(Text.literal(utterance.speakerName()).formatted(toneColor))
+@@ -100,9 +112,16 @@ public class WatheBotsClient implements ClientModInitializer {
+             LOGGER.debug("[wathebots-client] roster: {}", roster.namesCsv());
+         });
+ 
+-        // 3. Per-client-tick: update 3D OpenAL positions, poll STT Push-to-Talk, and re-probe every 10s
++        // 3b. Item 8: /wathebots hudtest S2C trigger (works from client chat or RCON without shadowing /wathebots)
++        ClientPlayNetworking.registerGlobalReceiver(SpeechPayloads.HudTestPayload.ID, (payload, ctx) -> {
++            ctx.client().execute(PhraseHudRenderer::runHudTest);
++        });
++
++        // 4. Per-client-tick: 3D OpenAL positions, phrase HUD, STT PTT + live meter, and 10s capability re-probe
+         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+             SpatialAudioEngine.tick(client);
++            PhraseHudRenderer.tick(client);
++            ClientSttCapture.tickHud(client);
+             if (pttKey != null) {
+                 boolean down = pttKey.isPressed();
+                 if (down && !wasPttDown) ClientSttCapture.startRecording();
+diff --git a/src/main/java/redero/wathebots/command/BotsCommand.java b/src/main/java/redero/wathebots/command/BotsCommand.java
+index d92587a..a8a0376 100644
+--- a/src/main/java/redero/wathebots/command/BotsCommand.java
++++ b/src/main/java/redero/wathebots/command/BotsCommand.java
+@@ -111,6 +111,7 @@ public final class BotsCommand {
+                                                         .executes(BotsCommand::navProbe)))))
+                         .then(CommandManager.argument("y", IntegerArgumentType.integer(-64, 320))
+                                 .executes(BotsCommand::navDump)))
++                .then(literal("hudtest").executes(BotsCommand::hudTestCmd))
+                 .then(literal("reload").executes(BotsCommand::reload));
+     }
+ 
+@@ -392,6 +393,22 @@ public final class BotsCommand {
+         return 1;
+     }
+ 
++    private static int hudTestCmd(CommandContext<ServerCommandSource> context) {
++        ServerPlayerEntity caller = context.getSource().getPlayer();
++        if (caller != null) {
++            boolean ok = redero.wathebots.net.SpeechPayloads.sendHudTest(caller);
++            context.getSource().sendFeedback(
++                    () -> Text.literal(ok ? "Triggered phrase HUD test." : "Client does not support phrase HUD test packet."),
++                    false);
++            return ok ? 1 : 0;
++        }
++        int sent = redero.wathebots.net.SpeechPayloads.broadcastHudTest(context.getSource().getServer());
++        context.getSource().sendFeedback(
++                () -> Text.literal("Triggered phrase HUD test on " + sent + " connected client(s)."),
++                false);
++        return sent;
++    }
++
+     private static int reload(CommandContext<ServerCommandSource> context) {
+         BotConfig.load();
+         context.getSource().sendFeedback(() -> Text.literal("Wathe Bots config reloaded."), false);
+diff --git a/src/main/java/redero/wathebots/game/WatheActions.java b/src/main/java/redero/wathebots/game/WatheActions.java
+index 3fc46e9..b965a62 100644
+--- a/src/main/java/redero/wathebots/game/WatheActions.java
++++ b/src/main/java/redero/wathebots/game/WatheActions.java
+@@ -47,21 +47,91 @@ public final class WatheActions {
+ 
+     private WatheActions() {}
+ 
+-    /** Select the first empty hotbar slot (0..8), falling back to any non-weapon/non-key slot. */
+-    public static int selectEmptyHand(ServerPlayerEntity bot) {
++    /** True if {@code stack} is a weapon, key, or killer/shop contraband item that should stay hidden. */
++    public static boolean isContraband(ItemStack stack) {
++        if (stack == null || stack.isEmpty()) return false;
++        return stack.isOf(WatheItems.KNIFE)
++                || stack.isIn(WatheItemTags.GUNS)
++                || stack.isOf(WatheItems.KEY)
++                || stack.isOf(WatheItems.CROWBAR)
++                || stack.isOf(WatheItems.LOCKPICK)
++                || stack.isOf(WatheItems.GRENADE)
++                || stack.isOf(WatheItems.POISON_VIAL)
++                || stack.isOf(WatheItems.SCORPION)
++                || stack.isOf(WatheItems.BODY_BAG)
++                || stack.isOf(WatheItems.FIRECRACKER);
++    }
++
++    /**
++     * Item 5.1: ensure the bot's hands are empty by selecting an empty hotbar slot,
++     * stowing offhand contraband/items, and moving hotbar contraband into main inventory (9..35)
++     * when the hotbar has no empty slots.
++     */
++    public static int enforceEmptyHand(ServerPlayerEntity bot, boolean isKiller) {
+         PlayerInventory inv = bot.getInventory();
++
++        // 1. Clear offhand contraband (or any offhand item for killers) into main inventory 9..35
++        if (!inv.offHand.isEmpty()) {
++            ItemStack off = inv.offHand.get(0);
++            if (!off.isEmpty() && (isKiller || isContraband(off))) {
++                int dst = findEmptyMainSlot(inv);
++                if (dst >= 0) {
++                    inv.setStack(dst, off.copy());
++                    inv.offHand.set(0, ItemStack.EMPTY);
++                }
++            }
++        }
++
++        // 2. For killers, stow all killer contraband out of hotbar 0..8 into main inventory 9..35
++        if (isKiller) {
++            for (int slot = 0; slot < 9; slot++) {
++                ItemStack stack = inv.getStack(slot);
++                if (!stack.isEmpty() && isContraband(stack)) {
++                    int dst = findEmptyMainSlot(inv);
++                    if (dst >= 0) {
++                        inv.setStack(dst, stack.copy());
++                        inv.setStack(slot, ItemStack.EMPTY);
++                    }
++                }
++            }
++        }
++
++        // 3. Select first empty hotbar slot 0..8
+         for (int slot = 0; slot < 9; slot++) {
+             if (inv.getStack(slot).isEmpty()) {
+                 inv.selectedSlot = slot;
+                 return slot;
+             }
+         }
+-        return selectHotbarSlot(bot, stack ->
+-                !stack.isOf(WatheItems.KNIFE)
+-                        && !stack.isIn(WatheItemTags.GUNS)
+-                        && !stack.isOf(WatheItems.KEY)
+-                        && !stack.isOf(WatheItems.CROWBAR)
+-                        && !stack.isOf(WatheItems.LOCKPICK));
++
++        // 4. Hotbar full: stow any contraband from hotbar 0..8 into main inventory 9..35 and select that freed slot
++        for (int slot = 0; slot < 9; slot++) {
++            ItemStack stack = inv.getStack(slot);
++            if (!stack.isEmpty() && isContraband(stack)) {
++                int dst = findEmptyMainSlot(inv);
++                if (dst >= 0) {
++                    inv.setStack(dst, stack.copy());
++                    inv.setStack(slot, ItemStack.EMPTY);
++                    inv.selectedSlot = slot;
++                    return slot;
++                }
++            }
++        }
++
++        // 5. Fallback: select any non-contraband hotbar slot
++        return selectHotbarSlot(bot, stack -> !isContraband(stack));
++    }
++
++    private static int findEmptyMainSlot(PlayerInventory inv) {
++        for (int slot = 9; slot < 36; slot++) {
++            if (inv.getStack(slot).isEmpty()) return slot;
++        }
++        return -1;
++    }
++
++    /** Select the first empty hotbar slot (0..8), stowing contraband if needed. */
++    public static int selectEmptyHand(ServerPlayerEntity bot) {
++        return enforceEmptyHand(bot, false);
+     }
+ 
+     /** Select the first hotbar slot matching {@code predicate}, or -1 if absent. */
+@@ -77,6 +147,43 @@ public final class WatheActions {
+         return -1;
+     }
+ 
++    /**
++     * Equip an item matching {@code predicate} from anywhere in the inventory: checks hotbar 0..8 first,
++     * then swaps from main inventory 9..35 into an empty (or non-contraband) hotbar slot.
++     */
++    public static int equipFromInventory(ServerPlayerEntity bot, Predicate<ItemStack> predicate) {
++        int hotbar = selectHotbarSlot(bot, predicate);
++        if (hotbar >= 0) return hotbar;
++        PlayerInventory inv = bot.getInventory();
++        for (int src = 9; src < 36; src++) {
++            ItemStack stack = inv.getStack(src);
++            if (!stack.isEmpty() && predicate.test(stack)) {
++                int targetSlot = -1;
++                for (int h = 0; h < 9; h++) {
++                    if (inv.getStack(h).isEmpty()) {
++                        targetSlot = h;
++                        break;
++                    }
++                }
++                if (targetSlot < 0) {
++                    for (int h = 0; h < 9; h++) {
++                        if (!isContraband(inv.getStack(h))) {
++                            targetSlot = h;
++                            break;
++                        }
++                    }
++                }
++                if (targetSlot < 0) targetSlot = 0;
++                ItemStack prev = inv.getStack(targetSlot);
++                inv.setStack(targetSlot, stack.copy());
++                inv.setStack(src, prev.copy());
++                inv.selectedSlot = targetSlot;
++                return targetSlot;
++            }
++        }
++        return -1;
++    }
++
+     public static boolean hasItem(ServerPlayerEntity bot, Predicate<ItemStack> predicate) {
+         PlayerInventory inv = bot.getInventory();
+         for (int slot = 0; slot < inv.size(); slot++) {
+@@ -100,7 +207,7 @@ public final class WatheActions {
+         }
+         if (killer.distanceTo(target) > STAB_RANGE) return false;
+         if (killer.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE)) return false;
+-        if (selectHotbarSlot(killer, stack -> stack.isOf(WatheItems.KNIFE)) < 0) return false;
++        if (equipFromInventory(killer, stack -> stack.isOf(WatheItems.KNIFE)) < 0) return false;
+ 
+         new KnifeStabPayload.Receiver().receive(
+                 new KnifeStabPayload(target.getId()),
+@@ -126,7 +233,7 @@ public final class WatheActions {
+             return false;
+         }
+         if (shooter.distanceTo(target) >= GUN_RANGE) return false;
+-        if (selectHotbarSlot(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
++        if (equipFromInventory(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
+         ItemStack gun = shooter.getMainHandStack();
+         if (shooter.getItemCooldownManager().isCoolingDown(gun.getItem())) return false;
+ 
+@@ -149,7 +256,7 @@ public final class WatheActions {
+      */
+     public static boolean tryShootMiss(ServerPlayerEntity shooter, String intendedName) {
+         if (!shooter.isAlive() || shooter.isSpectator()) return false;
+-        if (selectHotbarSlot(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
++        if (equipFromInventory(shooter, stack -> stack.isIn(WatheItemTags.GUNS)) < 0) return false;
+         ItemStack gun = shooter.getMainHandStack();
+         if (shooter.getItemCooldownManager().isCoolingDown(gun.getItem())) return false;
+ 
+@@ -179,7 +286,7 @@ public final class WatheActions {
+                 ? doorPos.down() : doorPos;
+         if (!(world.getBlockEntity(lower) instanceof DoorBlockEntity doorBe)) return false;
+         if (doorBe.isJammed() || doorBe.isBlasted()) return false;
+-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.CROWBAR)) < 0) return false;
++        if (equipFromInventory(killer, s -> s.isOf(WatheItems.CROWBAR)) < 0) return false;
+ 
+         doorBe.jam();
+         killer.swingHand(Hand.MAIN_HAND);
+@@ -197,7 +304,7 @@ public final class WatheActions {
+     public static boolean tryUseFirecracker(ServerPlayerEntity killer) {
+         if (!killer.isAlive() || killer.isSpectator()) return false;
+         if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.FIRECRACKER)) < 0) return false;
++        if (equipFromInventory(killer, s -> s.isOf(WatheItems.FIRECRACKER)) < 0) return false;
+         var world = killer.getServerWorld();
+         FirecrackerEntity fc = WatheEntities.FIRECRACKER.create(world);
+         if (fc == null) return false;
+@@ -219,7 +326,7 @@ public final class WatheActions {
+         if (!killer.isAlive() || killer.isSpectator() || body == null || body.isRemoved()) return false;
+         if (!GameWorldComponent.KEY.get(killer.getWorld()).canUseKillerFeatures(killer)) return false;
+         if (killer.squaredDistanceTo(body) > 3.2 * 3.2) return false;
+-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.BODY_BAG)) < 0) return false;
++        if (equipFromInventory(killer, s -> s.isOf(WatheItems.BODY_BAG)) < 0) return false;
+         var world = killer.getServerWorld();
+         body.discard();
+         world.playSound(null, body.getX(), body.getY() + 0.1f, body.getZ(),
+@@ -248,7 +355,7 @@ public final class WatheActions {
+             return false;
+         }
+         if (plate.getPoisoner() != null || plate.getStoredItems().isEmpty()) return false;
+-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.POISON_VIAL)) < 0) return false;
++        if (equipFromInventory(killer, s -> s.isOf(WatheItems.POISON_VIAL)) < 0) return false;
+ 
+         plate.setPoisoner(killer.getUuidAsString());
+         if (!killer.isCreative()) killer.getMainHandStack().decrement(1);
+@@ -274,7 +381,7 @@ public final class WatheActions {
+             return false;
+         }
+         if (bedBe.hasScorpion()) return false;
+-        if (selectHotbarSlot(killer, s -> s.isOf(WatheItems.SCORPION)) < 0) return false;
++        if (equipFromInventory(killer, s -> s.isOf(WatheItems.SCORPION)) < 0) return false;
+ 
+         bedBe.setHasScorpion(true, killer.getUuid());
+         if (!killer.isCreative()) killer.getMainHandStack().decrement(1);
+@@ -300,7 +407,12 @@ public final class WatheActions {
+         if (bot.getItemCooldownManager().isCoolingDown(item)) return false;
+         int before = shop.balance;
+         shop.tryBuy(idx);
+-        return shop.balance < before;
++        boolean bought = shop.balance < before;
++        if (bought) {
++            boolean isKiller = GameWorldComponent.KEY.get(bot.getWorld()).canUseKillerFeatures(bot);
++            enforceEmptyHand(bot, isKiller);
++        }
++        return bought;
+     }
+ 
+     /** Minimal {@link ServerPlayNetworking.Context} backed by a fake player. */
+diff --git a/src/main/java/redero/wathebots/nav/AsyncPathfinder.java b/src/main/java/redero/wathebots/nav/AsyncPathfinder.java
+index 6d7b005..8f3d53d 100644
+--- a/src/main/java/redero/wathebots/nav/AsyncPathfinder.java
++++ b/src/main/java/redero/wathebots/nav/AsyncPathfinder.java
+@@ -231,16 +231,27 @@ public final class AsyncPathfinder {
+                     continue;
+                 }
+ 
+-                // no corner cutting on diagonals (checked at source and destination level)
++                // Item 3.1/3.2: edge-midpoint AABB sweep mask + strict no-corner-cutting on diagonals
++                if ((dx != 0 || dz != 0) && !grid.canCrossHorizontal(p.getX(), p.getY(), p.getZ(), dx, dz)) {
++                    continue;
++                }
+                 if (dx != 0 && dz != 0) {
+-                    if (grid.flagsAt(p.getX() + dx, p.getY(), p.getZ()) == 0
+-                            || grid.flagsAt(p.getX(), p.getY(), p.getZ() + dz) == 0) {
++                    byte c1 = grid.flagsAt(p.getX() + dx, p.getY(), p.getZ());
++                    byte c2 = grid.flagsAt(p.getX(), p.getY(), p.getZ() + dz);
++                    if ((c1 & TrainNavGrid.F_WALKABLE) == 0 || (c2 & TrainNavGrid.F_WALKABLE) == 0) {
+                         continue;
+                     }
+-                    if (dy != 0 && (grid.flagsAt(nx, p.getY(), nz) == 0
+-                            || grid.flagsAt(p.getX(), ny, p.getZ() + dz) == 0)) {
++                    if ((c1 & (TrainNavGrid.F_DOOR | TrainNavGrid.F_CORRIDOR)) != 0
++                            || (c2 & (TrainNavGrid.F_DOOR | TrainNavGrid.F_CORRIDOR)) != 0) {
+                         continue;
+                     }
++                    if (dy != 0) {
++                        byte d1 = grid.flagsAt(p.getX() + dx, ny, p.getZ());
++                        byte d2 = grid.flagsAt(p.getX(), ny, p.getZ() + dz);
++                        if ((d1 & TrainNavGrid.F_WALKABLE) == 0 || (d2 & TrainNavGrid.F_WALKABLE) == 0) {
++                            continue;
++                        }
++                    }
+                 }
+ 
+                 double cost = (dx != 0 && dz != 0 ? SQRT2 : 1.0)
+diff --git a/src/main/java/redero/wathebots/nav/TrainNavGrid.java b/src/main/java/redero/wathebots/nav/TrainNavGrid.java
+index f17427c..dd91a7a 100644
+--- a/src/main/java/redero/wathebots/nav/TrainNavGrid.java
++++ b/src/main/java/redero/wathebots/nav/TrainNavGrid.java
+@@ -70,9 +70,17 @@ public final class TrainNavGrid {
+     /** support block below the feet that counts as step-like (same auto-step limit) */
+     private static final double STEP_SUPPORT_MAX_Y = 0.6;
+ 
++    /** 8 horizontal directions matching neighborMask bits 0..7 (N, NE, E, SE, S, SW, W, NW). */
++    private static final int[][] HORIZ_DIRS = {
++            {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}
++    };
++
+     private final int minX, minY, minZ;
+     private final int sx, sy, sz;
+     private final byte[] cells;
++    /** 8-bit horizontal edge-midpoint passability mask per cell (built on server thread). */
++    private final byte[] neighborMasks;
++    private volatile boolean masksReady;
+     private final boolean[] sampledCols; // sx*sz, raster over (x, z)
+     /** Verified exterior route from vestibule door → outside bar → ladder → roof edge → gangway → center strip. */
+     public record RoofRoute(
+@@ -112,6 +120,7 @@ public final class TrainNavGrid {
+         this.minX = minX; this.minY = minY; this.minZ = minZ;
+         this.sx = sx; this.sy = sy; this.sz = sz;
+         this.cells = cells;
++        this.neighborMasks = new byte[cells.length];
+         this.sampledCols = sampledCols;
+         this.createdTick = createdTick;
+     }
+@@ -175,6 +184,7 @@ public final class TrainNavGrid {
+         buildNanos += System.nanoTime() - t0;
+         boolean done = isComplete();
+         if (done && components == null) {
++            computeNeighborMasks(world);
+             computeComponents();
+         }
+         return done;
+@@ -185,6 +195,142 @@ public final class TrainNavGrid {
+      * as {@link AsyncPathfinder} (26-neighbor, {@code dy!=0} only via {@link #F_STEP}).
+      * Runs once after the grid completes (< 1 ms for ~2k walkable cells).
+      */
++    /**
++     * Build the 8-bit horizontal passability mask per walkable/door cell (Item 3.1):
++     * sweeps a 0.6x1.8 player AABB across each edge midpoint at both foot levels so thin
++     * walls, railings, and diagonal corners cannot be clipped through. Server thread only.
++     */
++    private void computeNeighborMasks(ServerWorld world) {
++        for (int idx = 0; idx < cells.length; idx++) {
++            byte srcFlags = cells[idx];
++            if ((srcFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
++            BlockPos p = posOf(idx);
++            int x = p.getX(), y = p.getY(), z = p.getZ();
++            int mask = 0;
++            for (int bit = 0; bit < 8; bit++) {
++                int dx = HORIZ_DIRS[bit][0];
++                int dz = HORIZ_DIRS[bit][1];
++                boolean diag = (dx != 0 && dz != 0);
++                if (diag) {
++                    byte f1 = flagsAt(x + dx, y, z);
++                    byte f2 = flagsAt(x, y, z + dz);
++                    if ((f1 & F_WALKABLE) == 0 || (f2 & F_WALKABLE) == 0) continue;
++                    if ((f1 & (F_DOOR | F_CORRIDOR)) != 0 || (f2 & (F_DOOR | F_CORRIDOR)) != 0) continue;
++                }
++                boolean passable = false;
++                for (int dy = -1; dy <= 1; dy++) {
++                    int nx = x + dx, ny = y + dy, nz = z + dz;
++                    if (!contains(nx, ny, nz)) continue;
++                    byte dstFlags = cells[index(nx, ny, nz)];
++                    if ((dstFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
++                    if (dy != 0 && (srcFlags & F_STEP) == 0 && (dstFlags & F_STEP) == 0) continue;
++                    if (!diag && ((srcFlags & F_DOOR) != 0 || (dstFlags & F_DOOR) != 0)) {
++                        passable = true;
++                        break;
++                    }
++                    if (isEdgeMidpointClear(world, x, y, z, nx, ny, nz)) {
++                        passable = true;
++                        break;
++                    }
++                }
++                if (passable) mask |= (1 << bit);
++            }
++            neighborMasks[idx] = (byte) mask;
++        }
++        this.masksReady = true;
++    }
++
++    /** Sweep a 0.6x1.8 player AABB at the midpoint between (x,y,z) and (nx,ny,nz) at both foot levels. */
++    private static boolean isEdgeMidpointClear(ServerWorld world, int x, int y, int z, int nx, int ny, int nz) {
++        double mx = (x + nx) * 0.5 + 0.5;
++        double mz = (z + nz) * 0.5 + 0.5;
++        int minFootY = Math.min(y, ny);
++        int maxFootY = Math.max(y, ny);
++        for (int fy = minFootY; fy <= maxFootY; fy++) {
++            // Player hitbox (0.58 wide, 1.75 tall) raised 0.08 off floor so slabs/steps don't false-trigger
++            Box box = new Box(mx - 0.29, fy + 0.08, mz - 0.29, mx + 0.29, fy + 1.80, mz + 0.29);
++            int bx0 = (int) Math.floor(box.minX);
++            int bx1 = (int) Math.floor(box.maxX);
++            int by0 = (int) Math.floor(box.minY);
++            int by1 = (int) Math.floor(box.maxY);
++            int bz0 = (int) Math.floor(box.minZ);
++            int bz1 = (int) Math.floor(box.maxZ);
++            for (int bx = bx0; bx <= bx1; bx++) {
++                for (int by = by0; by <= by1; by++) {
++                    for (int bz = bz0; bz <= bz1; bz++) {
++                        BlockPos bp = new BlockPos(bx, by, bz);
++                        if (!world.isChunkLoaded(bp)) continue;
++                        BlockState st = world.getBlockState(bp);
++                        if (st.getBlock() instanceof DoorPartBlock) continue;
++                        VoxelShape shape = st.getCollisionShape(world, bp);
++                        if (shape.isEmpty()) continue;
++                        Box localBox = box.offset(-bx, -by, -bz);
++                        if (intersects(shape, localBox)) return false;
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    public static int neighborBit(int dx, int dz) {
++        if (dx == 0 && dz == -1) return 0;
++        if (dx == 1 && dz == -1) return 1;
++        if (dx == 1 && dz == 0) return 2;
++        if (dx == 1 && dz == 1) return 3;
++        if (dx == 0 && dz == 1) return 4;
++        if (dx == -1 && dz == 1) return 5;
++        if (dx == -1 && dz == 0) return 6;
++        if (dx == -1 && dz == -1) return 7;
++        return -1;
++    }
++
++    /** 8-bit horizontal edge passability mask (N, NE, E, SE, S, SW, W, NW) at cell (x,y,z). */
++    public byte neighborMask(int x, int y, int z) {
++        if (!contains(x, y, z)) return 0;
++        return neighborMasks[index(x, y, z)];
++    }
++
++    /** True if horizontal crossing (dx, dz) from (x, y, z) passed the edge-midpoint AABB sweep. */
++    public boolean canCrossHorizontal(int x, int y, int z, int dx, int dz) {
++        if (!masksReady) return true;
++        int bit = neighborBit(dx, dz);
++        if (bit < 0) return true;
++        return (neighborMask(x, y, z) & (1 << bit)) != 0;
++    }
++
++    /** True when {@code pos} sits in the roof band (Item 6.1: F_ROOF or y >= minY + 8). */
++    public boolean isOnRoof(BlockPos pos) {
++        if (pos == null) return false;
++        return (flagsAt(pos.getX(), pos.getY(), pos.getZ()) & F_ROOF) != 0 || pos.getY() >= minY + 8;
++    }
++
++    /**
++     * True when {@code pos} is a suspicious killer exterior spot (roof or narrow exterior ledge/ladder),
++     * while explicitly excluding legitimate civilian flatcar/fresh-air cells ({@code outsideAnchors}).
++     */
++    public boolean isSuspiciousExterior(BlockPos pos) {
++        if (pos == null) return false;
++        if (isOnRoof(pos)) return true;
++        // Legit flatcar / open exterior walkway cells are F_WALKABLE (not F_ROOF) and sky-visible
++        if ((flagsAt(pos.getX(), pos.getY(), pos.getZ()) & F_WALKABLE) != 0
++                && outsideAnchors.contains(pos)) {
++            return false;
++        }
++        // Check if standing on/beside a roof-route exterior ladder/gold ledge (outside the jammed vestibule door)
++        for (BlockPos ladder : ladderBases) {
++            if (Math.abs(pos.getY() - ladder.getY()) <= 3
++                    && Math.abs(pos.getX() - ladder.getX()) <= 2
++                    && Math.abs(pos.getZ() - ladder.getZ()) <= 1) {
++                // Exclude interior vestibule cells (already F_WALKABLE inside the train)
++                if ((flagsAt(pos.getX(), pos.getY(), pos.getZ()) & F_WALKABLE) == 0) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
+     private void computeComponents() {
+         int[] comp = new int[cells.length];
+         int nextId = 0;
+@@ -211,11 +357,19 @@ public final class TrainNavGrid {
+                             byte dstFlags = cells[nIdx];
+                             if ((dstFlags & (F_WALKABLE | F_DOOR)) == 0) continue;
+                             if (dy != 0 && (srcFlags & F_STEP) == 0 && (dstFlags & F_STEP) == 0) continue;
++                            if (dx != 0 || dz != 0) {
++                                if (!canCrossHorizontal(p.getX(), p.getY(), p.getZ(), dx, dz)) continue;
++                            }
+                             if (dx != 0 && dz != 0) {
+-                                if (flagsAt(p.getX() + dx, p.getY(), p.getZ()) == 0
+-                                        || flagsAt(p.getX(), p.getY(), p.getZ() + dz) == 0) continue;
+-                                if (dy != 0 && (flagsAt(nx, p.getY(), nz) == 0
+-                                        || flagsAt(p.getX(), ny, p.getZ() + dz) == 0)) continue;
++                                byte f1 = flagsAt(p.getX() + dx, p.getY(), p.getZ());
++                                byte f2 = flagsAt(p.getX(), p.getY(), p.getZ() + dz);
++                                if ((f1 & F_WALKABLE) == 0 || (f2 & F_WALKABLE) == 0) continue;
++                                if ((f1 & (F_DOOR | F_CORRIDOR)) != 0 || (f2 & (F_DOOR | F_CORRIDOR)) != 0) continue;
++                                if (dy != 0) {
++                                    byte d1 = flagsAt(p.getX() + dx, ny, p.getZ());
++                                    byte d2 = flagsAt(p.getX(), ny, p.getZ() + dz);
++                                    if ((d1 & F_WALKABLE) == 0 || (d2 & F_WALKABLE) == 0) continue;
++                                }
+                             }
+                             comp[nIdx] = nextId;
+                             if (tail < queue.length) queue[tail++] = nIdx;
+diff --git a/src/main/java/redero/wathebots/net/SpeechPayloads.java b/src/main/java/redero/wathebots/net/SpeechPayloads.java
+index 25a3c8a..3c6f45d 100644
+--- a/src/main/java/redero/wathebots/net/SpeechPayloads.java
++++ b/src/main/java/redero/wathebots/net/SpeechPayloads.java
+@@ -200,10 +200,25 @@ public final class SpeechPayloads {
+         }
+     }
+ 
++    /** S2C trigger for deterministic {@code /wathebots hudtest} phrase-HUD preview (Item 8). */
++    public record HudTestPayload() implements CustomPayload {
++        public static final Id<HudTestPayload> ID =
++                new Id<>(Identifier.of(WatheBots.MOD_ID, "hud_test"));
++
++        public static final PacketCodec<RegistryByteBuf, HudTestPayload> CODEC =
++                PacketCodec.unit(new HudTestPayload());
++
++        @Override
++        public Id<? extends CustomPayload> getId() {
++            return ID;
++        }
++    }
++
+     public static void init() {
+         PayloadTypeRegistry.playS2C().register(LlmJobPayload.ID, LlmJobPayload.CODEC);
+         PayloadTypeRegistry.playS2C().register(BotUtterancePayload.ID, BotUtterancePayload.CODEC);
+         PayloadTypeRegistry.playS2C().register(SpeechRosterPayload.ID, SpeechRosterPayload.CODEC);
++        PayloadTypeRegistry.playS2C().register(HudTestPayload.ID, HudTestPayload.CODEC);
+         PayloadTypeRegistry.playC2S().register(SpeechCapabilityPayload.ID, SpeechCapabilityPayload.CODEC);
+         PayloadTypeRegistry.playC2S().register(SpeechResultPayload.ID, SpeechResultPayload.CODEC);
+         PayloadTypeRegistry.playC2S().register(PlayerSpeechPayload.ID, PlayerSpeechPayload.CODEC);
+@@ -281,6 +296,23 @@ public final class SpeechPayloads {
+         }
+     }
+ 
++    public static boolean sendHudTest(ServerPlayerEntity target) {
++        if (target == null || target.networkHandler == null || !ServerPlayNetworking.canSend(target, HudTestPayload.ID)) {
++            return false;
++        }
++        ServerPlayNetworking.send(target, new HudTestPayload());
++        return true;
++    }
++
++    public static int broadcastHudTest(MinecraftServer server) {
++        if (server == null) return 0;
++        int sent = 0;
++        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
++            if (sendHudTest(p)) sent++;
++        }
++        return sent;
++    }
++
+     public static void clearPlayer(UUID playerId) {
+         LLM_CLIENTS.remove(playerId);
+         TTS_CLIENTS.remove(playerId);
+diff --git a/src/main/java/redero/wathebots/role/InnocentBehavior.java b/src/main/java/redero/wathebots/role/InnocentBehavior.java
+index f31c048..32e31a6 100644
+--- a/src/main/java/redero/wathebots/role/InnocentBehavior.java
++++ b/src/main/java/redero/wathebots/role/InnocentBehavior.java
+@@ -74,6 +74,28 @@ public class InnocentBehavior implements RoleBehavior {
+             return;
+         }
+ 
++        // 1a-ext (Item 6.3): back away from and report anyone suspected of climbing on the roof/exterior ledge
++        long nowTick = bot.getServerWorld().getTime();
++        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
++            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
++            if (other.squaredDistanceTo(bot) > 10.0 * 10.0) continue;
++            if (ctx.memory.suspicionConfidence(other.getUuid(), nowTick) >= 0.75f
++                    && redero.wathebots.bot.BotMemory.isInFieldOfView(bot, other.getEyePos())
++                    && bot.canSee(other)) {
++                var grid = redero.wathebots.nav.NavGridManager.get();
++                if (grid != null && grid.isSuspiciousExterior(other.getBlockPos())) {
++                    BotReportBus.reportSighting(
++                            ctx, other.getUuid(), other.getName().getString(),
++                            other.getName().getString() + " is up on the roof!",
++                            0.90f, false);
++                    Vec3d away = fleeTarget(bot.getServerWorld(), bot, other.getPos());
++                    ctx.steering.setTarget(away, false);
++                    ctx.steering.tick();
++                    return;
++                }
++            }
++        }
++
+         // 1b. Notice and quietly report someone holding a killer-only contraband item (crowbar, lockpick, etc.)
+         Optional<ServerPlayerEntity> contrabandHolder = ctx.memory.nearestVisibleKillerItemHolder(bot);
+         if (contrabandHolder.isPresent() && contrabandHolder.get().distanceTo(bot) < fleeDist + 2.0) {
+diff --git a/src/main/java/redero/wathebots/role/KillerBehavior.java b/src/main/java/redero/wathebots/role/KillerBehavior.java
+index ce7a0eb..e7d13fe 100644
+--- a/src/main/java/redero/wathebots/role/KillerBehavior.java
++++ b/src/main/java/redero/wathebots/role/KillerBehavior.java
+@@ -9,6 +9,9 @@ import dev.doctor4t.wathe.index.WatheItems;
+ import net.minecraft.server.network.ServerPlayerEntity;
+ import net.minecraft.server.world.ServerWorld;
+ import redero.wathebots.bot.BotController;
++import redero.wathebots.bot.BotMemory;
++import redero.wathebots.bot.BotPersonality;
++import redero.wathebots.bot.BotRegistry;
+ import redero.wathebots.bot.BotReportBus;
+ import redero.wathebots.config.BotConfig;
+ import redero.wathebots.game.WatheActions;
+@@ -16,21 +19,33 @@ import redero.wathebots.game.WatheActions;
+ import java.util.ArrayList;
+ import java.util.HashSet;
+ import java.util.List;
++import java.util.Optional;
+ import java.util.Set;
+ import java.util.UUID;
+ 
++import static redero.wathebots.WatheBots.LOGGER;
++
+ /**
+- * Stealth-aware killer behavior:
++ * Stealth-aware killer behavior with six personality-weighted rotating strategies (P5B2 Item 4):
+  * <ul>
+- *   <li>Waits out an initial scatter grace period so everyone spreads across the train.</li>
+- *   <li>Keeps the knife <b>holstered</b> whenever witnesses are watching.</li>
+- *   <li>By default only stabs with <b>0 witnesses</b>. High-{@code crazy} killers may
+- *       occasionally risk a kill with <b>1 witness</b> — then immediately frame that
+- *       witness on {@link BotReportBus}!</li>
+- *   <li>Walks away casually after a kill.</li>
++ *   <li>{@link KillerStrategy#STALK_ISOLATED} — hunts targets with stale/isolated sightings.</li>
++ *   <li>{@link KillerStrategy#POISON_SABOTEUR} — buys and spikes food platters / drink trays.</li>
++ *   <li>{@link KillerStrategy#BLACKOUT_STRIKER} — triggers blackouts and capitalizes aggressively.</li>
++ *   <li>{@link KillerStrategy#FIRECRACKER_LURER} — buys/drops firecrackers for noise-masked strikes.</li>
++ *   <li>{@link KillerStrategy#SOCIAL_BLENDER} — blends into crowds and strikes when groups split.</li>
++ *   <li>{@link KillerStrategy#ROOF_AMBUSH} — capped at 1 ambusher server-wide, ≤5–10% weight, 0% if caution &gt; 0.6.</li>
+  * </ul>
+  */
+ public class KillerBehavior implements RoleBehavior {
++    public enum KillerStrategy {
++        STALK_ISOLATED,
++        POISON_SABOTEUR,
++        BLACKOUT_STRIKER,
++        FIRECRACKER_LURER,
++        SOCIAL_BLENDER,
++        ROOF_AMBUSH
++    }
++
+     private static final double STAB_RANGE = 2.8;
+     private static final double WITNESS_RANGE = 14.0;
+ 
+@@ -42,11 +57,27 @@ public class KillerBehavior implements RoleBehavior {
+     private int rebuyCheckTicks;
+     private boolean secretMurderRound;
+ 
++    private KillerStrategy activeStrategy = KillerStrategy.STALK_ISOLATED;
++    private int strategyTimerTicks;
++    private int roofAmbushCooldownTicks;
++
++    public KillerStrategy activeStrategy() {
++        return activeStrategy;
++    }
++
++    /** Called by {@link BotController} when a roof ambush finishes or aborts so the killer rotates cleanly. */
++    public void onRoofAmbushFinished(BotController ctx) {
++        roofAmbushCooldownTicks = 20 * 65; // 65s cooldown before eligible again
++        rotateStrategy(ctx, true);
++    }
++
+     @Override
+     public void onStart(BotController ctx) {
+         teammates.clear();
+         targetId = null;
+         reactionTicks = 0;
++        holsterDelayTicks = 0;
++        roofAmbushCooldownTicks = 0;
+         // Let the lobby scatter along the train before hunting (20–40s, scaled by personality)
+         int baseGrace = 20 * 20;
+         int extra = Math.round(ctx.personality.caution * 20 * 18);
+@@ -60,25 +91,79 @@ public class KillerBehavior implements RoleBehavior {
+             teammates.addAll(game.getAllKillerTeamPlayers());
+             teammates.remove(ctx.bot.getUuid());
+         }
++
++        activeStrategy = KillerStrategy.STALK_ISOLATED;
++        rotateStrategy(ctx, true); // never start straight into roof ambush during scatter grace
++    }
++
++    private void rotateStrategy(BotController ctx, boolean excludeRoof) {
++        KillerStrategy prev = activeStrategy;
++        BotPersonality p = ctx.personality;
++        BotRegistry reg = BotRegistry.get();
++        int activeAmbushers = reg != null ? reg.countActiveRoofAmbushers() : 0;
++
++        int wStalk = 20 + Math.round(p.crazy * 24.0f + (1.0f - p.caution) * 18.0f);
++        int wPoison = 14 + Math.round(p.skill * 30.0f + p.caution * 10.0f);
++        int wBlackout = 14 + Math.round(p.aggression * 32.0f);
++        int wFirecracker = 12 + Math.round(p.curiosity * 28.0f);
++        int wSocial = 16 + Math.round(p.socialness * 28.0f)
++                + (p.quirk == BotPersonality.Quirk.NOSY || p.quirk == BotPersonality.Quirk.CALM ? 12 : 0);
++
++        // Roof ambush strictly capped: max 1 active globally, 0% if caution > 0.6, <= 5-10% total share
++        boolean roofAllowed = !excludeRoof
++                && activeAmbushers == 0
++                && p.caution <= 0.60f
++                && roofAmbushCooldownTicks <= 0;
++        int otherTotal = wStalk + wPoison + wBlackout + wFirecracker + wSocial;
++        int maxRoofWeight = secretMurderRound
++                ? Math.max(4, otherTotal / 14)   // ~6.5% in secret_murder
++                : Math.max(5, otherTotal / 11);  // ~8.3% in standard murder
++        int wRoof = roofAllowed
++                ? Math.min(maxRoofWeight, Math.max(3, Math.round((1.0f - p.caution) * 12.0f)))
++                : 0;
++
++        int[] weights = {wStalk, wPoison, wBlackout, wFirecracker, wSocial, wRoof};
++        KillerStrategy[] vals = KillerStrategy.values();
++        int total = 0;
++        for (int w : weights) total += w;
++        int roll = ctx.random.nextInt(Math.max(1, total));
++        KillerStrategy chosen = KillerStrategy.STALK_ISOLATED;
++        for (int i = 0; i < vals.length; i++) {
++            roll -= weights[i];
++            if (roll < 0) {
++                chosen = vals[i];
++                break;
++            }
++        }
++        activeStrategy = chosen;
++        // Rotate every 45–75 s (900–1500 ticks)
++        strategyTimerTicks = 900 + ctx.random.nextInt(601);
++        LOGGER.info("[wathebots] {} strategy {} -> {}", ctx.name, prev, activeStrategy);
+     }
+ 
+     @Override
+     public void tick(BotController ctx) {
+         ServerPlayerEntity bot = ctx.bot;
+-        ctx.memory.recordVisitedX(bot.getBlockX(), bot.getServerWorld().getTime());
++        long now = bot.getServerWorld().getTime();
++        ctx.memory.recordVisitedX(bot.getBlockX(), now);
+ 
+-        // Periodic killer economy & item decision making
++        if (roofAmbushCooldownTicks > 0) roofAmbushCooldownTicks--;
++        if (--strategyTimerTicks <= 0) {
++            rotateStrategy(ctx, false);
++        }
++
++        // Periodic killer economy & item decision making (guided by active strategy)
+         if (--rebuyCheckTicks <= 0) {
+             rebuyCheckTicks = 60;
+             considerShopPurchases(ctx);
+         }
+ 
+-        // Always keep knife holstered while blending in
+         boolean knifeReady = WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))
+                 && !bot.getItemCooldownManager().isCoolingDown(WatheItems.KNIFE);
+ 
+         if (holsterDelayTicks > 0) {
+             holsterDelayTicks--;
++            ctx.requestHoldItem(Math.max(1, holsterDelayTicks));
+             if (holsterDelayTicks == 0) {
+                 holsterKnife(bot);
+             }
+@@ -108,6 +193,7 @@ public class KillerBehavior implements RoleBehavior {
+             if (!bodies.isEmpty()) {
+                 var body = bodies.get(0);
+                 if (bot.squaredDistanceTo(body) <= 3.0 * 3.0) {
++                    ctx.requestHoldItem(14);
+                     if (WatheActions.tryBagBody(bot, body)) {
+                         holsterDelayTicks = 6;
+                         return;
+@@ -127,6 +213,7 @@ public class KillerBehavior implements RoleBehavior {
+             if (bed.isPresent()) {
+                 var pos = bed.get();
+                 if (bot.squaredDistanceTo(pos.toCenterPos()) <= 2.8 * 2.8) {
++                    ctx.requestHoldItem(14);
+                     if (WatheActions.tryPlaceScorpion(bot, pos)) {
+                         holsterDelayTicks = 6;
+                         return;
+@@ -139,17 +226,22 @@ public class KillerBehavior implements RoleBehavior {
+             }
+         }
+ 
+-        // Active poison vial use: when alone near an unpoisoned food/drink tray, poison it!
++        // Strategy: POISON_SABOTEUR (or opportunistic poison vial use when alone near an unpoisoned tray)
+         if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL)) && ctx.canUseRoof()) {
++            int searchRadius = activeStrategy == KillerStrategy.POISON_SABOTEUR ? 24 : 10;
+             var tray = redero.wathebots.bot.movement.NavTargets.findNearbyFoodOrDrinkTray(
+-                    bot.getServerWorld(), bot.getBlockPos(), ctx.random.nextBoolean(), 10);
++                    bot.getServerWorld(), bot.getBlockPos(), ctx.random.nextBoolean(), searchRadius);
+             if (tray.isPresent()) {
+                 var pos = tray.get();
+                 if (bot.getServerWorld().getBlockEntity(pos) instanceof dev.doctor4t.wathe.block_entity.BeveragePlateBlockEntity plate
+                         && plate.getPoisoner() == null) {
+                     if (bot.squaredDistanceTo(pos.toCenterPos()) <= 2.8 * 2.8) {
++                        ctx.requestHoldItem(14);
+                         if (WatheActions.tryPoisonTray(bot, pos)) {
+                             holsterDelayTicks = 6;
++                            if (activeStrategy == KillerStrategy.POISON_SABOTEUR) {
++                                rotateStrategy(ctx, false);
++                            }
+                             return;
+                         }
+                     } else {
+@@ -161,20 +253,29 @@ public class KillerBehavior implements RoleBehavior {
+             }
+         }
+ 
+-        // Active crowbar use: if carrying a CROWBAR and alone near an exterior vestibule door,
+-        // jam it open and occasionally wait on the outside bar to ambush investigators!
+-        if (WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
++        // Strategy: ROOF_AMBUSH — strictly capped at 1 active ambusher globally (Item 4.1)
++        if (activeStrategy == KillerStrategy.ROOF_AMBUSH
++                && WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))
+                 && !bot.getItemCooldownManager().isCoolingDown(WatheItems.CROWBAR)
+                 && ctx.canUseRoof()) {
+-            var grid = redero.wathebots.nav.NavGridManager.get();
+-            if (grid != null && grid.isComplete()) {
+-                var route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
+-                if (route != null && bot.squaredDistanceTo(route.doorPos().toCenterPos()) <= 3.5 * 3.5) {
+-                    if (ctx.random.nextFloat() < 0.65f) {
+-                        if (ctx.commandClimbRoof(false, true)) return; // outside bar ambush
+-                    } else if (WatheActions.tryCrowbarDoor(bot, route.doorPos())) {
+-                        holsterDelayTicks = 6;
+-                        return;
++            BotRegistry reg = BotRegistry.get();
++            if (reg != null && reg.countActiveRoofAmbushers() >= 1) {
++                // Another killer already claimed the roof ambush slot — rotate immediately
++                rotateStrategy(ctx, true);
++            } else {
++                var grid = redero.wathebots.nav.NavGridManager.get();
++                if (grid != null && grid.isComplete()) {
++                    var route = grid.findNearestRoofRoute(bot.getServerWorld(), bot.getBlockPos());
++                    if (route != null) {
++                        if (bot.squaredDistanceTo(route.doorPos().toCenterPos()) <= 16.0 * 16.0) {
++                            if (ctx.commandClimbRoof(false, true)) {
++                                return;
++                            }
++                        } else {
++                            ctx.moveTo(route.insideStand().toCenterPos(), false);
++                            ctx.steering.tick();
++                            return;
++                        }
+                     }
+                 }
+             }
+@@ -183,7 +284,6 @@ public class KillerBehavior implements RoleBehavior {
+         if ((cooldownWalkAwayTicks > 0 && !(blackout && cooldownWalkAwayTicks < 100)) || !knifeReady) {
+             if (cooldownWalkAwayTicks > 0) cooldownWalkAwayTicks--;
+             holsterKnife(bot);
+-            // Panic-sprint away right after a risky kill; walk calmly once composed
+             boolean panicSprint = cooldownWalkAwayTicks > 140 && ctx.personality.steadiness < 0.55f;
+             ctx.tickWander(panicSprint);
+             return;
+@@ -196,16 +296,26 @@ public class KillerBehavior implements RoleBehavior {
+             return;
+         }
+ 
+-        ServerPlayerEntity target = resolveTarget(ctx);
++        // Strategy: SOCIAL_BLENDER — blend calmly in populated areas until a clean 0-witness opportunity appears
++        if (activeStrategy == KillerStrategy.SOCIAL_BLENDER && !blackout && !lateRound) {
++            ServerPlayerEntity opportunistic = findImmediateZeroWitnessTarget(ctx);
++            if (opportunistic == null) {
++                holsterKnife(bot);
++                ctx.tickWander(false);
++                return;
++            }
++            targetId = opportunistic.getUuid();
++        }
++
++        ServerPlayerEntity target = resolveTarget(ctx, now);
+         if (target == null) {
+             holsterKnife(bot);
+-            // Process-of-elimination sweep: head toward the least-recently-visited car segment
+             if (!ctx.steering.hasTarget()) {
+                 var grid = redero.wathebots.nav.NavGridManager.get();
+                 if (grid != null && grid.isComplete()) {
+                     var stats = grid.stats();
+                     var unvisitedX = ctx.memory.leastVisitedCarX(
+-                            stats.minX() + 10, stats.minX() + stats.sx() - 10, bot.getServerWorld().getTime());
++                            stats.minX() + 10, stats.minX() + stats.sx() - 10, now);
+                     if (unvisitedX.isPresent()) {
+                         var spot = grid.nearestWalkable(
+                                 new net.minecraft.util.math.BlockPos(unvisitedX.get(), bot.getBlockY(), bot.getBlockZ()), 6);
+@@ -238,10 +348,13 @@ public class KillerBehavior implements RoleBehavior {
+             }
+ 
+             if (!canKill) {
+-                // Too many eyes — optionally drop a firecracker distraction, then keep knife hidden
+-                if (witnesses.size() >= 2 && WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))
+-                        && ctx.random.nextFloat() < 0.35f) {
++                // FIRECRACKER_LURER (or opportunistic): drop firecracker distraction to peel witnesses away
++                float lureChance = activeStrategy == KillerStrategy.FIRECRACKER_LURER ? 0.80f : 0.35f;
++                if (witnesses.size() >= 1 && WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))
++                        && ctx.random.nextFloat() < lureChance) {
++                    ctx.requestHoldItem(14);
+                     WatheActions.tryUseFirecracker(bot);
++                    holsterDelayTicks = 6;
+                 }
+                 holsterKnife(bot);
+                 reactionTicks = 0;
+@@ -251,11 +364,12 @@ public class KillerBehavior implements RoleBehavior {
+                 return;
+             }
+ 
+-            WatheActions.selectHotbarSlot(bot, s -> s.isOf(WatheItems.KNIFE));
++            // Item 5.2: request explicit 16t hold window while drawing knife to stab
++            ctx.requestHoldItem(16);
++            WatheActions.equipFromInventory(bot, s -> s.isOf(WatheItems.KNIFE));
+             ctx.steering.face(target.getEyePos());
+             if (reactionTicks <= 0) {
+-                int base = ctx.personality.reactionDelayTicks(ctx.random, 8, 26);
+-                // In secret_murder everyone is dangerous (incl. roof threats) — react faster
++                int base = ctx.personality.reactionDelayTicks(ctx.random, 8, 24);
+                 if (secretMurderRound) base = Math.max(5, Math.round(base * 0.7f));
+                 reactionTicks = base;
+             } else {
+@@ -270,14 +384,16 @@ public class KillerBehavior implements RoleBehavior {
+                         target.velocityModified = true;
+                         bot.swingHand(net.minecraft.util.Hand.MAIN_HAND);
+                         targetId = null;
++                        ctx.requestHoldItem(12);
+                         holsterDelayTicks = 10;
+                         cooldownWalkAwayTicks = 100 + ctx.random.nextInt(120);
++                        rotateStrategy(ctx, false);
+                         return;
+                     }
++                    ctx.requestHoldItem(12);
+                     if (WatheActions.tryStab(bot, target)) {
+                         targetId = null;
+-                        // Keep the knife visibly drawn briefly before holstering (readable & fair)
+-                        holsterDelayTicks = 12 + ctx.random.nextInt(8);
++                        holsterDelayTicks = 12;
+                         if (frameWitness != null) {
+                             String wName = frameWitness.getName().getString();
+                             BotReportBus.reportSighting(
+@@ -290,6 +406,8 @@ public class KillerBehavior implements RoleBehavior {
+                         }
+                         cooldownWalkAwayTicks = (lateRound ? 80 : 160) + ctx.random.nextInt(lateRound ? 90 : 200);
+                         ctx.steering.stop();
++                        // Rotate strategy immediately after every kill!
++                        rotateStrategy(ctx, false);
+                     }
+                     return;
+                 }
+@@ -297,107 +415,101 @@ public class KillerBehavior implements RoleBehavior {
+             return;
+         }
+ 
+-        // Stalk toward the target with knife hidden (using A* pathing via moveTo)
++        // Stalk toward the target with empty hands (using A* pathing via moveTo)
+         holsterKnife(bot);
+         reactionTicks = 0;
+         if (!ctx.steering.hasTarget() || ctx.steering.target().squaredDistanceTo(target.getPos()) > 9.0) {
+-            ctx.moveTo(target.getPos(), dist > 10.0 && ctx.personality.aggression > 0.5f);
++            boolean sprint = dist > 10.0 && (ctx.personality.aggression > 0.5f
++                    || activeStrategy == KillerStrategy.BLACKOUT_STRIKER && blackout);
++            ctx.moveTo(target.getPos(), sprint);
+         }
+         ctx.steering.tick();
+     }
+ 
+-    /**
+-     * Spend killer balance purposefully based on role needs and personality:
+-     * 1) Knife first, 2) Lockpick in keys doorMode, 3) Crowbar for exterior/roof access,
+-     * 4) Blackout (200) before hunting when bold, 5) Psycho Mode (300) for high-crazy killers.
+-     */
++    /** Strategy-guided shop purchases; {@link WatheActions#tryBuy} automatically stows bought items out of hand. */
+     private void considerShopPurchases(BotController ctx) {
+         ServerPlayerEntity bot = ctx.bot;
+         int balance = PlayerShopComponent.KEY.get(bot).balance;
+-        if (balance < 25) return;
++        if (balance < 10) return;
+ 
+         // 1. Always secure a knife first (100)
+-        if (!WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))) {
++        if (balance >= 100 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.KNIFE))) {
+             WatheActions.tryBuy(bot, WatheItems.KNIFE);
+             return;
+         }
+ 
+-        // 2. In keys mode, buy a lockpick (50) so locked cabin doors don't block hunts
++        // 2. Strategy-specific priority purchase
++        switch (activeStrategy) {
++            case POISON_SABOTEUR -> {
++                if (balance >= 100 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL))) {
++                    WatheActions.tryBuy(bot, WatheItems.POISON_VIAL);
++                    return;
++                }
++            }
++            case BLACKOUT_STRIKER -> {
++                if (balance >= 200 && cooldownWalkAwayTicks <= 60) {
++                    WatheActions.tryBuy(bot, WatheItems.BLACKOUT);
++                    return;
++                }
++            }
++            case FIRECRACKER_LURER -> {
++                if (balance >= 10 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))) {
++                    WatheActions.tryBuy(bot, WatheItems.FIRECRACKER);
++                    return;
++                }
++            }
++            case ROOF_AMBUSH -> {
++                if (balance >= 25 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))) {
++                    WatheActions.tryBuy(bot, WatheItems.CROWBAR);
++                    return;
++                }
++            }
++            default -> {}
++        }
++
++        // 3. General utility purchases
+         if ("keys".equalsIgnoreCase(BotConfig.get().doorMode)
+                 && balance >= 50
+                 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.LOCKPICK))) {
+             WatheActions.tryBuy(bot, WatheItems.LOCKPICK);
+             return;
+         }
+-
+-        // 3. Aggressive or crazy killers buy a crowbar (25) to open exterior/roof routes
+-        if (balance >= 75
+-                && (ctx.personality.aggression > 0.45f || ctx.personality.crazy > 0.35f)
+-                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.CROWBAR))) {
+-            WatheActions.tryBuy(bot, WatheItems.CROWBAR);
+-            return;
+-        }
+-
+-        // 3b. Distraction firecracker (10)
+-        if (balance >= 10
+-                && ctx.personality.aggression > 0.35f
+-                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.FIRECRACKER))) {
+-            WatheActions.tryBuy(bot, WatheItems.FIRECRACKER);
+-            return;
+-        }
+-
+-        // 3c. Patient/cautious killers buy a Poison Vial (100) to spike food platters or drink trays
+-        if (balance >= 100
+-                && ctx.personality.caution > 0.45f
+-                && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.POISON_VIAL))
+-                && ctx.random.nextFloat() < 0.45f) {
+-            WatheActions.tryBuy(bot, WatheItems.POISON_VIAL);
+-            return;
+-        }
+-
+-        // 3d. Tricky killers buy a Scorpion (150) to trap a cabin bed
+-        if (balance >= 150
+-                && ctx.personality.crazy > 0.40f
++        if (balance >= 150 && ctx.personality.crazy > 0.45f
+                 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.SCORPION))
+-                && ctx.random.nextFloat() < 0.35f) {
++                && ctx.random.nextFloat() < 0.30f) {
+             WatheActions.tryBuy(bot, WatheItems.SCORPION);
+             return;
+         }
+-
+-        // 4. High-caution killers buy a Body Bag (200) to clean up evidence
+-        if (balance >= 200
+-                && ctx.personality.caution > 0.55f
++        if (balance >= 200 && ctx.personality.caution > 0.55f
+                 && !WatheActions.hasItem(bot, s -> s.isOf(WatheItems.BODY_BAG))) {
+             WatheActions.tryBuy(bot, WatheItems.BODY_BAG);
+             return;
+         }
+-
+-        // 5. High-crazy killers with 300+ may trigger Psycho Mode
+-        if (balance >= 300 && ctx.personality.crazy > 0.65f && ctx.random.nextFloat() < 0.35f) {
++        if (balance >= 300 && ctx.personality.crazy > 0.65f && ctx.random.nextFloat() < 0.30f) {
+             WatheActions.tryBuy(bot, WatheItems.PSYCHO_MODE);
+             return;
+         }
+-
+-        // 6. Bold killers with 200+ trigger a Blackout right before hunting
+         if (balance >= 200 && cooldownWalkAwayTicks <= 40
+-                && ctx.personality.aggression > 0.4f && ctx.random.nextFloat() < 0.4f) {
++                && ctx.personality.aggression > 0.45f && ctx.random.nextFloat() < 0.35f) {
+             WatheActions.tryBuy(bot, WatheItems.BLACKOUT);
+         }
+     }
+ 
+     private void holsterKnife(ServerPlayerEntity bot) {
+-        if (bot.getMainHandStack().isOf(WatheItems.KNIFE)) {
+-            int safe = WatheActions.selectHotbarSlot(bot, s -> !s.isOf(WatheItems.KNIFE));
+-            if (safe < 0) {
+-                // Pick an empty slot so we aren't openly carrying the knife
+-                for (int i = 0; i < 9; i++) {
+-                    if (bot.getInventory().getStack(i).isEmpty()) {
+-                        bot.getInventory().selectedSlot = i;
+-                        break;
+-                    }
+-                }
++        WatheActions.enforceEmptyHand(bot, true);
++    }
++
++    private ServerPlayerEntity findImmediateZeroWitnessTarget(BotController ctx) {
++        ServerPlayerEntity bot = ctx.bot;
++        for (ServerPlayerEntity other : bot.getServerWorld().getPlayers()) {
++            if (other == bot || !other.isAlive() || other.isSpectator()) continue;
++            if (teammates.contains(other.getUuid())) continue;
++            if (other.squaredDistanceTo(bot) <= 4.5 * 4.5 && bot.canSee(other)
++                    && findWitnesses(bot, other).isEmpty()) {
++                return other;
+             }
+         }
++        return null;
+     }
+ 
+     private List<ServerPlayerEntity> findWitnesses(ServerPlayerEntity killer, ServerPlayerEntity target) {
+@@ -414,7 +526,7 @@ public class KillerBehavior implements RoleBehavior {
+         return result;
+     }
+ 
+-    private ServerPlayerEntity resolveTarget(BotController ctx) {
++    private ServerPlayerEntity resolveTarget(BotController ctx, long now) {
+         ServerPlayerEntity bot = ctx.bot;
+         ServerWorld world = bot.getServerWorld();
+         if (targetId != null) {
+@@ -427,7 +539,6 @@ public class KillerBehavior implements RoleBehavior {
+ 
+         UUID knownVig = ctx.memory.knownVigilanteId().orElse(null);
+ 
+-        // Prefer isolated targets (fewer nearby players)
+         ServerPlayerEntity best = null;
+         double bestScore = Double.MAX_VALUE;
+         for (ServerPlayerEntity candidate : world.getPlayers()) {
+@@ -440,11 +551,19 @@ public class KillerBehavior implements RoleBehavior {
+                 if (other.distanceTo(candidate) < WITNESS_RANGE) nearby++;
+             }
+             double score = dist + nearby * 18.0;
+-            // Avoid the known vigilante (strongly deprioritize unless desperate/isolated!)
++
++            // D7 / Item 4.4: STALK_ISOLATED prefers targets whose latestSighting is stale or isolated
++            if (activeStrategy == KillerStrategy.STALK_ISOLATED) {
++                Optional<BotMemory.Sighting> last = ctx.memory.latestSighting(candidate.getUuid());
++                if (last.isEmpty() || (now - last.get().tick()) > 20L * 25L) {
++                    score -= 10.0;
++                }
++                if (nearby == 0) score -= 12.0;
++            }
++
+             if (knownVig != null && candidate.getUuid().equals(knownVig)) {
+                 score += 35.0;
+             }
+-            // Teammate opportunity: prioritize a civilian currently near a killer teammate (double-team!)
+             for (UUID mateId : teammates) {
+                 ServerPlayerEntity mate = world.getServer().getPlayerManager().getPlayer(mateId);
+                 if (mate != null && mate.isAlive() && !mate.isSpectator()
+@@ -453,7 +572,6 @@ public class KillerBehavior implements RoleBehavior {
+                     break;
+                 }
+             }
+-            // Killer instinct: prioritize targets with low mood (easier to isolate/gaslight!)
+             try {
+                 float mood = dev.doctor4t.wathe.cca.PlayerMoodComponent.KEY.get(candidate).getMood();
+                 if (mood < 0.55f) score -= 10.0;
+diff --git a/src/main/java/redero/wathebots/role/VigilanteBehavior.java b/src/main/java/redero/wathebots/role/VigilanteBehavior.java
+index bc279a8..8ba67b9 100644
+--- a/src/main/java/redero/wathebots/role/VigilanteBehavior.java
++++ b/src/main/java/redero/wathebots/role/VigilanteBehavior.java
+@@ -40,7 +40,9 @@ public class VigilanteBehavior implements RoleBehavior {
+         if (hasGun && shotCooldownTicks == 0) {
+             ServerPlayerEntity suspect = findVisibleSuspect(ctx);
+             if (suspect != null) {
+-                WatheActions.selectHotbarSlot(bot, s -> s.isIn(WatheItemTags.GUNS));
++                // Item 5.2: explicit 10t hold window while aiming/firing the revolver
++                ctx.requestHoldItem(10);
++                WatheActions.equipFromInventory(bot, s -> s.isIn(WatheItemTags.GUNS));
+                 ctx.steering.stop();
+                 ctx.steering.face(suspect.getEyePos());
+                 if (aimTicks <= 0) {
+@@ -68,9 +70,9 @@ public class VigilanteBehavior implements RoleBehavior {
+         }
+ 
+         aimTicks = 0;
+-        // Keep revolver holstered when not actively aiming at a suspect
++        // Keep revolver holstered when not actively aiming at a suspect (Item 5)
+         if (bot.getMainHandStack().isIn(WatheItemTags.GUNS)) {
+-            WatheActions.selectEmptyHand(bot);
++            WatheActions.enforceEmptyHand(bot, false);
+         }
+         fallback.tick(ctx);
+     }
+@@ -87,9 +89,13 @@ public class VigilanteBehavior implements RoleBehavior {
+         ServerPlayerEntity best = null;
+         double bestDistSq = SHOOT_RANGE * SHOOT_RANGE;
+ 
++        var grid = redero.wathebots.nav.NavGridManager.get();
+         for (ServerPlayerEntity other : world.getPlayers()) {
+             if (other == bot || !other.isAlive() || other.isSpectator()) continue;
+-            if (ctx.memory.suspicionConfidence(other.getUuid(), now) < minConfidence) continue;
++            float conf = ctx.memory.suspicionConfidence(other.getUuid(), now);
++            boolean suspiciousRoof = grid != null && grid.isSuspiciousExterior(other.getBlockPos())
++                    && (ctx.personality.aggression >= 0.50f || conf >= 0.90f);
++            if (conf < minConfidence && !suspiciousRoof) continue;
+             double dSq = other.squaredDistanceTo(bot);
+             if (dSq < bestDistSq && bot.canSee(other)) {
+                 bestDistSq = dSq;
+diff --git a/src/main/java/redero/wathebots/speech/NameResolver.java b/src/main/java/redero/wathebots/speech/NameResolver.java
+index d9d0206..25a6b5a 100644
+--- a/src/main/java/redero/wathebots/speech/NameResolver.java
++++ b/src/main/java/redero/wathebots/speech/NameResolver.java
+@@ -104,7 +104,7 @@ public final class NameResolver {
+         alias("Jack", "jac", "jackie", "jak");
+         alias("Katherine", "kate", "kathy", "catherine", "kath", "kathryn");
+         alias("Lionel", "lyonel", "lion", "lionell");
+-        alias("Mabel", "mable", "may", "mabell");
++        alias("Mabel", "mable", "mabell");
+         alias("Nathaniel", "nathan", "nat", "nate", "nathanial");
+         alias("Ottoline", "otto", "ottie", "ottilia", "otto line", "ottoline");
+         alias("Percival", "percy", "persival", "percivel");
+@@ -129,7 +129,7 @@ public final class NameResolver {
+         alias("Ignatius", "iggy", "ignatious", "ignatz");
+         alias("June", "junie", "joon", "june");
+         alias("Kenneth", "ken", "kenny", "kennet", "kennith");
+-        alias("Lottie", "lot", "lottie", "charlotte", "lottie");
++        alias("Lottie", "lottie", "charlotte");
+         alias("Montgomery", "monty", "montgomry", "montgomerie");
+         alias("Nellie", "nell", "nelly", "nelley");
+         alias("Otis", "odis", "otter", "oatis", "ottis");
+@@ -244,6 +244,16 @@ public final class NameResolver {
+                 int allowed = Math.max(1, Math.min(cfg, Math.max(1, token.length() / 4)));
+                 if (bestToken != null && bestDist <= allowed && (bestDist == 0 || secondDist - bestDist >= 2)) {
+                     hit = byLowerName.get(bestToken);
++                } else if (bestToken != null && bestDist <= allowed) {
++                    // Try contextual facing boost on tied/close fuzzy candidates before giving up
++                    List<ServerPlayerEntity> closeCandidates = new ArrayList<>();
++                    for (Map.Entry<String, ServerPlayerEntity> e : byLowerName.entrySet()) {
++                        if (levenshtein(token, e.getKey()) <= bestDist + 1 && !closeCandidates.contains(e.getValue())) {
++                            closeCandidates.add(e.getValue());
++                        }
++                    }
++                    hit = pickContextual(speaker, closeCandidates);
++                    if (hit == null) nearMissTokens.add(token);
+                 } else if (bestToken != null && bestDist <= 2) {
+                     nearMissTokens.add(token);
+                 }
+@@ -269,11 +279,13 @@ public final class NameResolver {
+         // A.2: a resolved name is only an ADDRESS when the transcript is actually aimed
+         // at it; otherwise it is a mention (witness summons, A.8).
+         ServerPlayerEntity addressed = null;
++        int addressedIdx = Integer.MAX_VALUE;
+         if (!fromBotUtterance) {
+             for (ServerPlayerEntity m : mentioned) {
+                 int idx = firstMatchIndex.getOrDefault(m.getUuid(), Integer.MAX_VALUE);
+-                if (isAddressForm(tokens, idx)) {
++                if (isAddressForm(transcript, tokens, idx)) {
+                     addressed = m;
++                    addressedIdx = idx;
+                     break;
+                 }
+             }
+@@ -285,9 +297,22 @@ public final class NameResolver {
+         }
+ 
+         if (mentioned.size() > 1) {
+-            // "Boris, everyone, listen" or "Boris and Vivian" → group-address semantics,
+-            // primary is the explicitly named addressee.
+-            return new Resolved(Mode.GROUP, addressed, List.copyOf(mentioned), nearMissTokens);
++            // Only treat as GROUP when a group keyword is present OR a second person is co-addressed at the front
++            // ("Boris and Vivian, listen"). "Boris, shoot Clara!" / "Boris, did you see Clara?" stay Mode.DIRECT!
++            boolean coAddressed = false;
++            for (ServerPlayerEntity m : mentioned) {
++                if (m.getUuid().equals(addressed.getUuid())) continue;
++                int otherIdx = firstMatchIndex.getOrDefault(m.getUuid(), Integer.MAX_VALUE);
++                if (otherIdx == addressedIdx + 2
++                        && addressedIdx + 1 < tokens.size()
++                        && ("and".equals(tokens.get(addressedIdx + 1)) || "or".equals(tokens.get(addressedIdx + 1)))) {
++                    coAddressed = true;
++                    break;
++                }
++            }
++            if (hasGroupKeyword(tokens) || coAddressed) {
++                return new Resolved(Mode.GROUP, addressed, List.copyOf(mentioned), nearMissTokens);
++            }
+         }
+         return new Resolved(Mode.DIRECT, addressed, List.copyOf(mentioned), nearMissTokens);
+     }
+@@ -349,12 +374,23 @@ public final class NameResolver {
+      * transcript, directly after a greeting prefix, or as a stand-alone call
+      * ("Boris!"). "Where is Boris?" is a mention, not an address.
+      */
+-    private static boolean isAddressForm(List<String> tokens, int matchIndex) {
++    private static boolean isAddressForm(String rawTranscript, List<String> tokens, int matchIndex) {
+         if (matchIndex == Integer.MAX_VALUE || tokens.isEmpty()) return false;
+         if (tokens.size() == 1) return true;                 // stand-alone call: "Boris!"
+         if (matchIndex == 0) return true;                    // "Boris, where were you?"
+         // after one greeting prefix: "hey Boris, ..." / "hi Vivian"
+-        return matchIndex == 1 && ADDRESS_PREFIXES.contains(tokens.get(0));
++        if (matchIndex == 1 && ADDRESS_PREFIXES.contains(tokens.get(0))) return true;
++        // trailing vocative after a comma: "Where were you, Boris?" / "Did you hear that, Clara!"
++        if (matchIndex == tokens.size() - 1 && rawTranscript != null) {
++            int lastComma = rawTranscript.lastIndexOf(',');
++            if (lastComma >= 0) {
++                String tail = rawTranscript.substring(lastComma + 1).replaceAll("[^a-zA-Z0-9 ]", "").trim();
++                if (!tail.isEmpty() && tail.split("\s+").length <= 2) {
++                    return true;
++                }
++            }
++        }
++        return false;
+     }
+ 
+     /** Of several weak candidates, the one within 4 blocks facing the speaker wins (A.1.6). */
+diff --git a/src/main/java/redero/wathebots/speech/PersuasionEngine.java b/src/main/java/redero/wathebots/speech/PersuasionEngine.java
+new file mode 100644
+index 0000000..7e3757d
+--- /dev/null
++++ b/src/main/java/redero/wathebots/speech/PersuasionEngine.java
+@@ -0,0 +1,189 @@
++package redero.wathebots.speech;
++
++import dev.doctor4t.wathe.index.tag.WatheItemTags;
++import net.minecraft.server.network.ServerPlayerEntity;
++import redero.wathebots.bot.BotController;
++import redero.wathebots.bot.BotMemory;
++import redero.wathebots.bot.BotPersonality;
++import redero.wathebots.game.WatheActions;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.regex.Pattern;
++
++/**
++ * Deterministic server-side persuasion evaluator (Item 7: "shoot Boris!").
++ *
++ * <p>The server always makes the gameplay decision from {@link BotMemory} + {@link BotPersonality}
++ * (zero GPS omniscience, deterministic core). The LLM only receives the resulting
++ * {@link ShootVerdict} + {@code reasonHint} to phrase the reply naturally in character.</p>
++ */
++public final class PersuasionEngine {
++    public enum ShootVerdict {
++        NO_GUN,
++        AGREE_SHOOT,
++        HESITATE_NEED_PROOF,
++        REFUSE_TRUST_TARGET,
++        REFUSE_SUSPECT_SPEAKER
++    }
++
++    public record ShootEvaluation(ShootVerdict verdict, float score, String reasonHint) {}
++
++    private static final Pattern SHOOT_VERB = Pattern.compile(
++            "\\b(shoot|kill|take\\s+out|gun\\s+down|blast|off\\s+with)\\b",
++            Pattern.CASE_INSENSITIVE);
++
++    private static final long PRESSURE_WINDOW_TICKS = 20L * 60L; // 60 s follow-up window
++    private static final long RECENT_SIGHTING_TICKS = 20L * 45L;
++    private static final float AGREE_THRESHOLD = 0.48f;
++
++    /** Tracks last shoot-request tick per (responderUuid, targetUuid) for multi-turn pressure contagion. */
++    private static final Map<String, Long> LAST_PRESSURE = new ConcurrentHashMap<>();
++
++    private PersuasionEngine() {}
++
++    /** True if the transcript contains a shoot/kill request verb. */
++    public static boolean isShootRequest(String transcript) {
++        if (transcript == null || transcript.isBlank()) return false;
++        return SHOOT_VERB.matcher(transcript).find();
++    }
++
++    /**
++     * Resolve the single shoot target from {@link NameResolver.Resolved}:
++     * <ul>
++     *   <li>{@code "Boris, shoot Clara!"} → {@code primary=Boris, mentioned=[Boris, Clara]} → target is {@code Clara}.</li>
++     *   <li>{@code "shoot Boris!"} → {@code mentioned=[Boris]} → target is {@code Boris}.</li>
++     * </ul>
++     * Returns {@code null} when zero or ambiguous (>1) candidate targets remain.
++     */
++    public static ServerPlayerEntity pickShootTarget(NameResolver.Resolved resolved, ServerPlayerEntity speaker) {
++        if (resolved == null || speaker == null) return null;
++        List<ServerPlayerEntity> candidates = new ArrayList<>();
++        for (ServerPlayerEntity m : resolved.mentioned()) {
++            if (!m.getUuid().equals(speaker.getUuid())) {
++                candidates.add(m);
++            }
++        }
++        if (candidates.size() == 1) {
++            return candidates.get(0);
++        }
++        if (resolved.primary() != null) {
++            List<ServerPlayerEntity> nonPrimary = new ArrayList<>();
++            for (ServerPlayerEntity c : candidates) {
++                if (!c.getUuid().equals(resolved.primary().getUuid())) {
++                    nonPrimary.add(c);
++                }
++            }
++            if (nonPrimary.size() == 1) {
++                return nonPrimary.get(0);
++            }
++        }
++        return null;
++    }
++
++    /**
++     * Deterministically evaluate whether {@code responder} agrees to shoot {@code target}
++     * at {@code speaker}'s request. Uses only {@link BotMemory} + {@link BotPersonality}
++     * (never reads live world coordinates of {@code target}).
++     */
++    public static ShootEvaluation evaluateShootRequest(
++            BotController responder,
++            ServerPlayerEntity speaker,
++            ServerPlayerEntity target,
++            long now) {
++        if (responder == null || speaker == null || target == null) {
++            return new ShootEvaluation(ShootVerdict.HESITATE_NEED_PROOF, 0.0f, "unclear request");
++        }
++        UUID speakerId = speaker.getUuid();
++        UUID targetId = target.getUuid();
++        String targetName = target.getName().getString();
++
++        // Multi-turn pressure contagion: a second shoot-request within 60 s raises target suspicion before scoring.
++        String pressureKey = responder.bot.getUuid() + "->" + targetId;
++        Long prevPress = LAST_PRESSURE.put(pressureKey, now);
++        boolean pressedAgain = prevPress != null && (now - prevPress) <= PRESSURE_WINDOW_TICKS;
++        if (pressedAgain) {
++            float speakerWeight = responder.memory.getTrust(speakerId) * responder.memory.getCredibility(speakerId);
++            float bump = Math.max(0.28f, Math.min(0.62f, 0.35f + 0.30f * speakerWeight));
++            responder.memory.reportSuspicion(targetId, "pressing", bump, now + 20L * 60L);
++        }
++
++        boolean hasGun = WatheActions.hasItem(responder.bot, s -> s.isIn(WatheItemTags.GUNS));
++        float speakerTrust = responder.memory.getTrust(speakerId);
++        float speakerCred = responder.memory.getCredibility(speakerId);
++        boolean speakerSuspect = responder.memory.isSuspectedKiller(speakerId, now);
++
++        float targetSus = responder.memory.suspicionConfidence(targetId, now);
++        boolean targetSuspect = responder.memory.isSuspectedKiller(targetId, now);
++        float targetTrust = responder.memory.getTrust(targetId);
++        int targetClean = responder.memory.getCleanSightings(targetId);
++        BotMemory.Sighting lastSeen = responder.memory.latestSighting(targetId).orElse(null);
++        boolean seenRecently = lastSeen != null && (now - lastSeen.tick()) <= RECENT_SIGHTING_TICKS;
++
++        // 1. Responder has no gun (or is a killer without a gun — deflect without outing role)
++        if (!hasGun) {
++            if (!seenRecently) {
++                return new ShootEvaluation(ShootVerdict.NO_GUN, 0.0f,
++                        "you have no gun and haven't even seen " + targetName + " recently");
++            }
++            return new ShootEvaluation(ShootVerdict.NO_GUN, 0.0f,
++                    "you don't carry a gun — tell them you're unarmed");
++        }
++
++        // 2. Speaker themselves is suspected (unless overwhelming proof on target)
++        if (speakerSuspect && targetSus < 0.80f) {
++            responder.memory.adjustTrust(speakerId, -0.08f);
++            return new ShootEvaluation(ShootVerdict.REFUSE_SUSPECT_SPEAKER, 0.0f,
++                    "you suspect " + speaker.getName().getString() + " yourself and refuse to take orders from them");
++        }
++
++        // 3. Target is trusted with clean sightings and no active suspicion
++        if (!targetSuspect && targetSus < 0.25f && (targetTrust >= 0.60f || targetClean >= 3)) {
++            return new ShootEvaluation(ShootVerdict.REFUSE_TRUST_TARGET, 0.10f,
++                    targetName + " has " + targetClean + " clean sightings and you trust them");
++        }
++
++        // 4. Deterministic persuasion score from speaker trust/credibility, target evidence, and personality
++        BotPersonality p = responder.personality;
++        float score = 0.0f;
++        score += 0.34f * speakerTrust * speakerCred;
++        score += 0.56f * targetSus;
++        if (pressedAgain) score += 0.12f;
++        score -= Math.min(0.28f, targetClean * 0.06f);
++        score -= Math.max(0.0f, targetTrust - 0.50f) * 0.35f;
++        score += (p.aggression - 0.50f) * 0.22f;
++        score -= (p.caution - 0.50f) * 0.20f;
++        score += (p.socialness - 0.50f) * 0.06f;
++        if (seenRecently) score += 0.05f;
++
++        if (p.quirk == BotPersonality.Quirk.PARANOID) score += 0.14f;
++        else if (p.quirk == BotPersonality.Quirk.CALM) score -= 0.12f;
++        else if (p.quirk == BotPersonality.Quirk.SHARP) score += (targetSus >= 0.45f ? 0.10f : -0.08f);
++        else if (p.quirk == BotPersonality.Quirk.NOSY) score += 0.04f;
++
++        score = Math.max(0.0f, Math.min(1.0f, score));
++
++        if (score >= AGREE_THRESHOLD) {
++            String basis = targetSus >= 0.50f
++                    ? "you already suspected " + targetName + " and agree to go after them"
++                    : String.format(Locale.ROOT, "you trust %s enough to go after %s",
++                            speaker.getName().getString(), targetName);
++            return new ShootEvaluation(ShootVerdict.AGREE_SHOOT, score, basis);
++        }
++
++        // Middle band: hesitate, ask for proof, and keep an eye on target so follow-up pressure can tip them over
++        responder.memory.reportSuspicion(targetId, "watch_request", Math.max(targetSus, 0.32f), now + 20L * 45L);
++        String hint = targetClean > 0
++                ? "not convinced yet — " + targetName + " seemed clean (" + targetClean + " times); ask for real proof"
++                : "not enough proof on " + targetName + " yet — hesitate and ask what they saw";
++        return new ShootEvaluation(ShootVerdict.HESITATE_NEED_PROOF, score, hint);
++    }
++
++    public static void clear() {
++        LAST_PRESSURE.clear();
++    }
++}
+diff --git a/src/main/java/redero/wathebots/speech/PhraseBank.java b/src/main/java/redero/wathebots/speech/PhraseBank.java
+index 344496f..fdd24f1 100644
+--- a/src/main/java/redero/wathebots/speech/PhraseBank.java
++++ b/src/main/java/redero/wathebots/speech/PhraseBank.java
+@@ -101,6 +101,38 @@ public final class PhraseBank {
+                 new Entry("This car creaks like it's confessing something.", 2),
+                 new Entry("You've got a look about you. Haven't decided which yet.", 2));
+ 
++        // ---------------------------------------------------------------- persuasion & outside clues (P5B2)
++
++        put("PERSUASION_AGREE_SHOOT",
++                new Entry("Alright, I've seen enough. I'm going after {subject}.", 3, null, "alert"),
++                new Entry("Fine — {subject} has been acting off anyway. Stand back.", 2, null, "alert"),
++                new Entry("You're right. I'll handle {subject} myself.", 2, null, "alert"));
++
++        put("PERSUASION_HESITATE_NEED_PROOF",
++                new Entry("Slow down — I need real proof before I pull the trigger on {subject}.", 3, null, "curious"),
++                new Entry("Hold on, why {subject}? Tell me what you actually saw.", 2, null, "curious"),
++                new Entry("I'm not shooting {subject} on a hunch. Keep watching them.", 2, null, "curious"));
++
++        put("PERSUASION_REFUSE_TRUST_TARGET",
++                new Entry("No way — {subject} has been clean every time I saw them.", 3, null, "casual"),
++                new Entry("Forget it, I trust {subject}. Pick another suspect.", 2, null, "casual"),
++                new Entry("I'm not shooting {subject}, they've been fine all round.", 2, null, "casual"));
++
++        put("PERSUASION_REFUSE_SUSPECT_SPEAKER",
++                new Entry("I don't trust you enough to take orders right now.", 3, null, "alert"),
++                new Entry("Nice try — I'm watching you more than {subject}.", 2, null, "alert"),
++                new Entry("Back off. Why are you so eager for me to shoot {subject}?", 2, null, "alert"));
++
++        put("PERSUASION_NO_GUN",
++                new Entry("With what? I don't have a gun on me.", 3, null, "casual"),
++                new Entry("I'm unarmed — find the vigilante if you think it's {subject}.", 2, null, "casual"),
++                new Entry("Can't help you there, I'm not carrying anything.", 2, null, "casual"));
++
++        put("SAW_OUTSIDE",
++                new Entry("Hold on — {subject} was up on the roof!", 3, null, "accusation"),
++                new Entry("Why is {subject} climbing outside the train?!", 3, null, "accusation"),
++                new Entry("I just saw {subject} out on the exterior ledge!", 2, null, "alert"));
++
+         // ---------------------------------------------------------------- heard sounds (P2 reactions)
+ 
+         put("HEARD_SOUND_LOUD",
+diff --git a/src/main/java/redero/wathebots/speech/SpeechCoordinator.java b/src/main/java/redero/wathebots/speech/SpeechCoordinator.java
+index 1aab4e8..3898078 100644
+--- a/src/main/java/redero/wathebots/speech/SpeechCoordinator.java
++++ b/src/main/java/redero/wathebots/speech/SpeechCoordinator.java
+@@ -37,7 +37,10 @@ import static redero.wathebots.WatheBots.LOGGER;
+ public final class SpeechCoordinator {
+     /** Clue types that always mean "a player is waiting" → conversational lane. */
+     private static final Set<String> CONVERSATIONAL_CLUE_TYPES = Set.of(
+-            "PLAYER_CONVERSATION", "GASLIGHT_DEFENSE", "MANUAL_SAY");
++            "PLAYER_CONVERSATION", "GASLIGHT_DEFENSE", "MANUAL_SAY",
++            "PERSUASION_AGREE_SHOOT", "PERSUASION_HESITATE_NEED_PROOF",
++            "PERSUASION_REFUSE_TRUST_TARGET", "PERSUASION_REFUSE_SUSPECT_SPEAKER",
++            "PERSUASION_NO_GUN");
+ 
+     private static final Pattern ACTION_TAG = Pattern.compile("\\[ACTION:([^\\]]+)\\]", Pattern.CASE_INSENSITIVE);
+     private static final Pattern LEAKED_HEADER = Pattern.compile("^(?:Tone|Event|Context|Recent clues)\\s*:.*$", Pattern.CASE_INSENSITIVE);
+@@ -124,8 +127,9 @@ public final class SpeechCoordinator {
+         if (server == null) return;
+         long now = speaker.bot.getServerWorld().getTime();
+ 
+-        boolean conversational = promptedById != null
+-                || CONVERSATIONAL_CLUE_TYPES.contains(clueType == null ? "" : clueType);
++        boolean llmOnline = !SpeechPayloads.llmClients().isEmpty();
++        boolean conversational = llmOnline && (promptedById != null
++                || CONVERSATIONAL_CLUE_TYPES.contains(clueType == null ? "" : clueType));
+         if (!conversational && priority.ordinal() >= Priority.P2_REACTIVE.ordinal()
+                 && BotConfig.get().speechLlmForAmbient
+                 && !SpeechPayloads.llmClients().isEmpty()
+diff --git a/src/main/java/redero/wathebots/speech/SpeechNlu.java b/src/main/java/redero/wathebots/speech/SpeechNlu.java
+index 5eb6725..2992a68 100644
+--- a/src/main/java/redero/wathebots/speech/SpeechNlu.java
++++ b/src/main/java/redero/wathebots/speech/SpeechNlu.java
+@@ -167,9 +167,17 @@ public final class SpeechNlu {
+                 || lower.startsWith("hello") || lower.startsWith("yo ");
+ 
+         if (cfg.debugClues) {
++            String targetLabel = resolved.primary() != null ? resolved.primary().getName().getString() : "\u2014";
++            Text nluDbg = Text.literal(String.format(Locale.ROOT,
++                    "[STT\u2192NLU] mode=%s target=%s listeners=%d",
++                    resolved.mode(), targetLabel, listeners.size()));
++            speaker.sendMessage(nluDbg, false);
+             Text dbg = Text.literal("[stt:" + source + "] " + speaker.getName().getString() + ": \"" + transcript + "\"");
+             for (ServerPlayerEntity op : speaker.getServer().getPlayerManager().getPlayerList()) {
+-                if (op.hasPermissionLevel(2)) op.sendMessage(dbg, false);
++                if (op.hasPermissionLevel(2)) {
++                    op.sendMessage(dbg, false);
++                    if (!op.getUuid().equals(speaker.getUuid())) op.sendMessage(nluDbg, false);
++                }
+             }
+         }
+         LOGGER.info("[wathebots] heard {} ({}): \"{}\" (listeners={} address={} mentions={}{})",
+@@ -278,27 +286,67 @@ public final class SpeechNlu {
+                     gaslightKiller, "gaslight", "GASLIGHT_DEFENSE",
+                     speaker.getName().getString(),
+                     "Deny accusation; act shocked" + (speakerLowMood ? " and point out they look sleep-deprived/hallucinating" : ""),
+-                    transcript, speaker.getUuid(), maxRange, Priority.P1_CONVERSATIONAL, false);
++                    transcript, hasLlmClients() ? speaker.getUuid() : null, maxRange, Priority.P1_CONVERSATIONAL, false);
+             handled.add(gaslightKiller.bot.getUuid());
+         }
+ 
++        // ---- Item 7: PersuasionEngine ("shoot Boris!" / "Boris, shoot Clara!")
++        boolean persuasionHandled = false;
++        if (PersuasionEngine.isShootRequest(transcript)) {
++            ServerPlayerEntity shootTarget = PersuasionEngine.pickShootTarget(resolved, speaker);
++            if (shootTarget != null) {
++                BotController evalBot = pickPersuasionResponder(namedResponder, listeners, speaker, shootTarget);
++                if (evalBot != null && !handled.contains(evalBot.bot.getUuid())) {
++                    PersuasionEngine.ShootEvaluation eval =
++                            PersuasionEngine.evaluateShootRequest(evalBot, speaker, shootTarget, now);
++                    String targetName = shootTarget.getName().getString();
++                    LOGGER.info("[wathebots] persuasion: {} verdict={} score={} target={} ({})",
++                            evalBot.name, eval.verdict(),
++                            String.format(Locale.ROOT, "%.2f", eval.score()), targetName, eval.reasonHint());
++                    if (eval.verdict() == PersuasionEngine.ShootVerdict.AGREE_SHOOT) {
++                        evalBot.applyLlmShootOrder(shootTarget, now);
++                    }
++                    evalBot.steering.face(speaker.getEyePos());
++                    String clueKey = "PERSUASION_" + eval.verdict().name();
++                    String pTone = eval.verdict() == PersuasionEngine.ShootVerdict.AGREE_SHOOT
++                            || eval.verdict() == PersuasionEngine.ShootVerdict.REFUSE_SUSPECT_SPEAKER
++                            ? "alert" : "curious";
++                    String pDetail = String.format(Locale.ROOT,
++                            "Verdict=%s Target=%s Score=%.2f Reason=%s",
++                            eval.verdict(), targetName, eval.score(), eval.reasonHint());
++                    SpeechCoordinator.requestSpeech(
++                            evalBot, pTone, clueKey, targetName, pDetail, transcript, clueKey,
++                            hasLlmClients() ? speaker.getUuid() : null,
++                            maxRange, Priority.P1_CONVERSATIONAL, false);
++                    handled.add(evalBot.bot.getUuid());
++                    persuasionHandled = true;
++                }
++            }
++        }
++
+         boolean skipAmbientReply = !resolved.mentioned().isEmpty() || resolved.mode() == NameResolver.Mode.GROUP;
+-        if (namedResponder != null) {
++        if (!persuasionHandled && namedResponder != null) {
+             speakToSpeaker(namedResponder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
+             handled.add(namedResponder.bot.getUuid());
+-        } else if (!reactionOnly && !skipAmbientReply) {
+-            // AMBIENT with no names: keep the P5a behaviour (nearest 1–2 bots answer) so
+-            // "hey" in chat still gets a reaction from whoever is standing closest.
++        } else if (!persuasionHandled && !reactionOnly && !skipAmbientReply && !listeners.isEmpty()) {
++            // Item 2.1: facing-aware AMBIENT promotion (<=9 blk in 55° cone, or question-like <=12 blk),
++            // keeping the P5a nearest 1–2 bot fallback as last resort.
+             List<BotController> sorted = new ArrayList<>(listeners);
+             sorted.sort(Comparator.comparingDouble((BotController b) -> b.bot.squaredDistanceTo(speaker)));
+-            int maxResponders = !sorted.isEmpty() && sorted.get(0).bot.squaredDistanceTo(speaker) <= 10.0 * 10.0
+-                    ? Math.min(2, sorted.size()) : 1;
+-            int sent = 0;
+-            for (BotController responder : sorted) {
+-                if (sent >= maxResponders) break;
+-                speakToSpeaker(responder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
+-                handled.add(responder.bot.getUuid());
+-                sent++;
++            BotController promoted = pickFacingOrQuestionResponder(sorted, speaker, lower);
++            if (promoted != null) {
++                speakToSpeaker(promoted, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
++                handled.add(promoted.bot.getUuid());
++            } else {
++                int maxResponders = sorted.get(0).bot.squaredDistanceTo(speaker) <= 10.0 * 10.0
++                        ? Math.min(2, sorted.size()) : 1;
++                int sent = 0;
++                for (BotController responder : sorted) {
++                    if (sent >= maxResponders) break;
++                    speakToSpeaker(responder, speaker, transcript, tone, resolved, maxRange, isGreeting, now);
++                    handled.add(responder.bot.getUuid());
++                    sent++;
++                }
+             }
+         }
+ 
+@@ -345,22 +393,84 @@ public final class SpeechNlu {
+                 speaker.getName().getString(), responder.memory.getTrust(speaker.getUuid()),
+                 address, rosterSnippet(speaker));
+         if ("whisper".equals(tone)) detail += " | whispered: lean in, answering quietly";
++        // Item 2.3: only dispatch to Lane-C LLM when at least one LLM worker is online;
++        // otherwise fall back cleanly to Lane-S PhraseBank without queueing into the void.
++        UUID llmPrompter = hasLlmClients() ? speaker.getUuid() : null;
++        String fallbackKey = greeting ? "GREETING_REPLY" : "CONVERSATION_SHRUG";
+         SpeechCoordinator.requestSpeech(
+                 responder, tone, "PLAYER_CONVERSATION",
+                 speaker.getName().getString(),
+                 detail,
+                 transcript,
+-                speaker.getUuid(),
++                fallbackKey,
++                llmPrompter,
+                 maxRange,
+                 Priority.P1_CONVERSATIONAL,
+-                greeting); // Lane C — delayed, not dropped; offline fallback = greeting reply/shrug
++                greeting);
++    }
++
++    /** Item 2.1: pick nearest bot within 9 blk in speaker's ~55° facing cone, or <=12 blk for question-like lines. */
++    private static BotController pickFacingOrQuestionResponder(
++            List<BotController> sortedByDist, ServerPlayerEntity speaker, String lower) {
++        Vec3d look = speaker.getRotationVec(1.0f);
++        Vec3d lookHoriz = new Vec3d(look.x, 0.0, look.z);
++        double lookLen = lookHoriz.length();
++        if (lookLen > 1e-4) {
++            lookHoriz = lookHoriz.multiply(1.0 / lookLen);
++            for (BotController b : sortedByDist) {
++                double dSq = b.bot.squaredDistanceTo(speaker);
++                if (dSq > 9.0 * 9.0) break;
++                Vec3d toBot = new Vec3d(b.bot.getX() - speaker.getX(), 0.0, b.bot.getZ() - speaker.getZ());
++                double len = toBot.length();
++                if (len < 0.25 || (toBot.x * lookHoriz.x + toBot.z * lookHoriz.z) / len >= 0.574) {
++                    return b;
++                }
++            }
++        }
++        boolean questionLike = lower.contains("?")
++                || lower.startsWith("who") || lower.startsWith("what") || lower.startsWith("where")
++                || lower.startsWith("when") || lower.startsWith("why") || lower.startsWith("how")
++                || lower.startsWith("anyone") || lower.startsWith("hello") || lower.startsWith("hey");
++        if (questionLike && !sortedByDist.isEmpty()
++                && sortedByDist.get(0).bot.squaredDistanceTo(speaker) <= 12.0 * 12.0) {
++            return sortedByDist.get(0);
++        }
++        return null;
++    }
++
++    /** Pick who evaluates a shoot request: addressed bot first, else nearest gun-holder, else nearest listener. */
++    private static BotController pickPersuasionResponder(
++            BotController namedResponder, List<BotController> listeners,
++            ServerPlayerEntity speaker, ServerPlayerEntity target) {
++        if (namedResponder != null && !namedResponder.bot.getUuid().equals(target.getUuid())) {
++            return namedResponder;
++        }
++        BotController bestGun = null;
++        double bestGunSq = Double.MAX_VALUE;
++        BotController bestAny = null;
++        double bestAnySq = Double.MAX_VALUE;
++        for (BotController b : listeners) {
++            if (b.bot.getUuid().equals(target.getUuid())) continue;
++            double dSq = b.bot.squaredDistanceTo(speaker);
++            if (dSq < bestAnySq) {
++                bestAnySq = dSq;
++                bestAny = b;
++            }
++            if (redero.wathebots.game.WatheActions.hasItem(
++                    b.bot, s -> s.isIn(dev.doctor4t.wathe.index.tag.WatheItemTags.GUNS))
++                    && dSq < bestGunSq) {
++                bestGunSq = dSq;
++                bestGun = b;
++            }
++        }
++        return bestGun != null ? bestGun : bestAny;
+     }
+ 
+-    /** GROUP election (A.2): closest + sociable, least-recently-heard as tie-breaker. */
++    /** GROUP election (A.2): closest + mild socialness tie-breaker (weight 9.0, Item 2.2). */
+     private static BotController electGroupResponder(List<BotController> listeners, ServerPlayerEntity speaker) {
+         List<BotController> ranked = new ArrayList<>(listeners);
+         ranked.sort(Comparator.comparingDouble((BotController b) ->
+-                b.bot.squaredDistanceTo(speaker) - b.personality.socialness * 24.0));
++                b.bot.squaredDistanceTo(speaker) - b.personality.socialness * 9.0));
+         if (ranked.isEmpty()) return null;
+         List<BotController> top = ranked.size() > 3 ? ranked.subList(0, 3) : ranked;
+         BotController elected = SpeechScheduler.leastRecentSpeaker(top);
+@@ -545,6 +655,7 @@ public final class SpeechNlu {
+         LAST_NAME_OVERHEARD.clear();
+         LAST_TESTIMONY.clear();
+         LAST_CHAT_HEARD.clear();
++        PersuasionEngine.clear();
+         ADDR_DIRECT.set(0);
+         ADDR_GROUP.set(0);
+         ADDR_AMBIENT.set(0);
